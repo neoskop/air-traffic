@@ -6,6 +6,23 @@
     <description>Updates für Air Traffic</description>
     <language>de</language>
     <item>
+      <title>Version 1.2</title>
+      <pubDate>Thu, 24 Dec 2026 12:41:47 +0000</pubDate>
+      <sparkle:version>11</sparkle:version>
+      <sparkle:shortVersionString>1.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+<ul>
+<li>Neu: Start bei der Anmeldung. Air Traffic läuft dann schon beim ersten Klick auf einen Link, ohne dass sich ein Fenster öffnet. Einschalten unter Einstellungen → Allgemein → Start; nach „Als Standardbrowser festlegen“ bietet Air Traffic es von selbst an.</li>
+<li>Schneller: Das Auswahlfenster ist beim ersten Link deutlich früher da, Regeln öffnen sich zügiger, und im Regel-Editor tippt es sich flüssiger.</li>
+<li>Reguläre Ausdrücke: Ein langsames Muster hält Regel-Editor, URL-Prüfung und „Regex mit KI erstellen“ nicht mehr an. Bis das neue Ergebnis da ist, bleibt das alte abgeblendet stehen.</li>
+<li>Regel-Editor: Wer direkt nach dem Tippen das Feld wechselt, verliert die letzte Eingabe nicht mehr.</li>
+<li>iCloud-Sync: Der Abgleich läuft im Hintergrund und endet sofort, wenn sich nichts geändert hat.</li>
+</ul>
+      ]]></description>
+      <enclosure url="https://github.com/neoskop/air-traffic/releases/download/v1.2/Air-Traffic-1.2.zip" length="8941700" type="application/octet-stream" sparkle:edSignature="uniHwvh8nW7NP2BMMA7i/RB+Phe2Mni3YaNlntWkO7TXPbRJlP7WyNIOeCO8+B/uv9pEyAGh70yz2GnlWcgeDQ=="/>
+    </item>
+    <item>
       <title>Version 1.1</title>
       <pubDate>Sat, 14 Nov 2026 23:42:02 +0000</pubDate>
       <sparkle:version>10</sparkle:version>
