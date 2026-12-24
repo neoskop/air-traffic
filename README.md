@@ -40,9 +40,10 @@ Standardaktion – zum Beispiel ein kleines Auswahlfenster mit allen Browsern.
 - **Choosy-Import:** übernimmt Regeln und Browserliste aus Choosy.
 - **Updates:** prüft täglich auf neue Versionen (Sparkle) und installiert sie automatisch –
   sobald weder Auswahlfenster noch Einstellungen offen sind.
+- **Start bei der Anmeldung:** auf Wunsch läuft Air Traffic schon beim ersten Klick auf einen Link, ohne Fenster.
 - **Hell und dunkel:** folgt standardmäßig macOS; unter Allgemein → Darstellung fest auf Hell oder Dunkel stellbar.
 
-Die Einstellungen haben sechs Tabs: **Allgemein** (Standardbrowser, Standardaktion, KI-Assistent,
+Die Einstellungen haben sechs Tabs: **Allgemein** (Standardbrowser, Start, Standardaktion, KI-Assistent,
 iCloud-Sync, Darstellung, Choosy-Import und Konfigurationsdatei), **Browser**, **Regeln**, **Safari**, **CLI & MCP** und **Updates**.
 
 | Auswahlfenster | Allgemein |
@@ -71,6 +72,8 @@ Alle Screenshots stammen aus der neutralen Beispiel-Konfiguration [`docs/demo-co
 3. Starten. Die App ist mit Developer ID signiert und von Apple notarisiert; Gatekeeper lässt sie
    ohne Umweg zu.
 4. In den Einstellungen unter **Allgemein** auf „Als Standardbrowser festlegen“ klicken und bestätigen.
+   Danach bietet Air Traffic an, künftig bei der Anmeldung zu starten – dann öffnet auch der erste Link nach
+   einem Neustart ohne Wartezeit. Ändern lässt sich das jederzeit unter Allgemein → Start.
 
 Voraussetzung: macOS 15 oder neuer.
 
@@ -170,7 +173,8 @@ Unter Allgemein → iCloud-Sync „Regeln über iCloud synchronisieren“ einsch
   auf einen anderen, vorhandenen Ordner um (Tests, Debug).
 - Synchronisiert wird beim Start, kurz nach jeder Änderung, bei Änderungen in iCloud Drive, alle 5 Minuten und
   mit „Jetzt synchronisieren“. Kommandozeile und MCP-Server synchronisieren nicht selbst; ihre Änderungen nimmt
-  die laufende App mit.
+  die laufende App mit. Hat sich seit der letzten Runde weder hier noch in iCloud etwas geändert, endet eine
+  Runde nach dem Lesen.
 
 ## Bauen aus dem Quellcode
 

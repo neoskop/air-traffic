@@ -9,8 +9,11 @@ public enum MatchLimits {
     public static let maxURLLength = 8192
     /// Gesamtbudget für alle regulären Ausdrücke eines Links.
     public static let regexBudget: Duration = .milliseconds(500)
-    /// Budget je Umschreibung für die Treffer-Vorschau im Regel-Editor (läuft im SwiftUI-`body`).
+    /// Budget je Umschreibung für die Treffer-Vorschau im Regel-Editor.
     public static let previewBudget: Duration = .milliseconds(100)
+    /// Budget für den sofortigen Versuch auf dem Main Thread (`LiveEvaluation`); reicht es nicht, geht es
+    /// im Hintergrund mit den vollen Grenzen weiter.
+    public static let liveBudget: Duration = .milliseconds(8)
 
     public static let tooLongWarning = "Link zu lang für Regeln"
 

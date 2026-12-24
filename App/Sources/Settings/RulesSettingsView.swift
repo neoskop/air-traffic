@@ -3,8 +3,9 @@ import SwiftUI
 
 /// Tab „Regeln“: Seitenleiste mit Suche bzw. URL-Prüfung und Liste, rechts der Editor.
 ///
-/// Liste und Editor sind eigene Views; die Zeilen kommen vorab berechnet aus
-/// `AppModel.ruleList` (Prüfung und Filter nur bei Änderung neu, kein `if` im `ForEach`).
+/// Liste und Editor sind eigene Views. Die Seitenleiste zeigt nur `AppModel.ruleList` (vorab berechnet,
+/// kein `if` im `ForEach`) und liest die Konfiguration nicht selbst – sonst baute jedes im Editor getippte
+/// Zeichen auch die Liste neu auf.
 struct RulesSettingsView: View {
     @Bindable var model: AppModel
     @Environment(\.undoManager) private var undoManager
@@ -20,38 +21,32 @@ struct RulesSettingsView: View {
         }
     }
 
-    /// „Regel n zeigen“ im Vorrang-Hinweis: Regel auswählen; ist sie nicht sichtbar,
-    /// im Prüfmodus „Alle Regeln“ zeigen, sonst Suche leeren.
+    /// „Regel n zeigen“ im Vorrang-Hinweis: Regel auswählen und in der Liste sichtbar machen.
     private func showRule(_ id: UUID) {
-        if !model.ruleList.contains(id) {
-            if model.ruleCheckURL != nil {
-                model.ruleCheckShowsAll = true
-            } else {
-                model.ruleQuery = ""
-            }
-        }
+        model.revealInRuleList(id)
         model.selectedRuleID = id
     }
 }
 
 // MARK: - Editor
 
-/// Rechte Seite: Editor der ausgewählten Regel, gebunden per ID.
+/// Rechte Seite: Editor der ausgewählten Regel. Beim Wechsel der Regel bleibt der Editor
+/// bestehen und zeigt nur andere Werte – ihn neu aufzubauen kostete ein Vielfaches.
 private struct RuleEditorHost: View {
-    @Bindable var model: AppModel
+    let model: AppModel
     let onShowRule: (UUID) -> Void
 
     var body: some View {
         if let id = model.selectedRuleID, let index = model.ruleIndex(id) {
             RuleEditorView(
-                rule: model.ruleBinding(id, fallback: model.config.rules[index]),
+                rule: model.config.rules[index],
                 model: model,
                 position: index + 1,
                 onShowRule: onShowRule,
                 checkURL: model.ruleCheckURL
             )
             // Nur neu aufbauen, wenn die ausgewählte Regel von außen geändert wurde.
-            .id("\(id)-\(model.editorResetCount)")
+            .id(model.editorResetCount)
         } else {
             Text("Regel auswählen oder anlegen.")
                 .foregroundStyle(.secondary)
@@ -81,23 +76,24 @@ private struct RuleSidebar: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
                 .padding(.bottom, isFiltering ? 4 : 6)
+            if list.check != nil || list.isCheckPending { modeRow(isPending: list.isCheckPending) }
             if let check = list.check {
-                modeRow
                 RuleCheckCard(
                     result: check,
-                    winner: check.decision.matchedRuleID.flatMap { model.rule(withID: $0) },
+                    winner: list.winner,
                     winnerPosition: check.decision.matchedRuleID.flatMap { list.positions[$0] },
-                    defaultAction: model.config.defaultAction,
-                    showsExtensionNote: model.extensionSettings != ExtensionSettings(),
+                    defaultAction: list.defaultAction,
+                    showsExtensionNote: list.hasExtensionSettings,
                     source: $model.ruleCheckSource,
                     modifiers: $model.ruleCheckModifiers
                 )
+                .modifier(StaleResult(isStale: list.isCheckPending))
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
                 checkCountRow(check)
-            } else if isFiltering {
+            } else if isFiltering, !list.isCheckPending {
                 HStack(spacing: 6) {
-                    Text("\(list.rows.count) von \(model.config.rules.count) Regeln")
+                    Text("\(list.rows.count) von \(list.ruleCount) Regeln")
                         .font(DS.small)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
@@ -110,9 +106,9 @@ private struct RuleSidebar: View {
                 .padding(.trailing, 12)
                 .padding(.bottom, 4)
             }
-            RuleListView(model: model, rows: list.rows, canReorder: !isFiltering, undoManager: undoManager)
+            RuleListView(model: model, list: list, canReorder: !isFiltering, undoManager: undoManager)
                 .overlay {
-                    if model.config.rules.isEmpty {
+                    if list.ruleCount == 0 {
                         emptyText("Keine Regeln.\nJeder Link nutzt die Standardaktion.")
                     } else if list.rows.isEmpty, list.check != nil {
                         emptyText("Keine Regel trifft. Mit „Alle Regeln“ siehst du, woran es scheitert.")
@@ -131,10 +127,10 @@ private struct RuleSidebar: View {
                 Spacer(minLength: 4)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
-                        pendingCounter
-                        footerLabel(list.check != nil)
+                        pendingCounter(list.pendingCount)
+                        footerLabel(list)
                     }
-                    pendingCounter
+                    pendingCounter(list.pendingCount)
                 }
             }
             .padding(.horizontal, 8)
@@ -143,16 +139,15 @@ private struct RuleSidebar: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private func footerLabel(_ checking: Bool) -> some View {
-        Text(footerText(checking: checking))
+    private func footerLabel(_ list: RuleListState) -> some View {
+        Text(footerText(list))
             .font(DS.small)
             .foregroundStyle(.secondary)
             .lineLimit(1)
     }
 
     /// Zähler wartender Regeln in der Fußleiste; leer, wenn keine wartet.
-    @ViewBuilder private var pendingCounter: some View {
-        let count = model.pendingRuleCount
+    @ViewBuilder private func pendingCounter(_ count: Int) -> some View {
         if count > 0 {
             Label("\(count) Freigabe nötig", systemImage: "exclamationmark.triangle.fill")
                 .font(DS.small.weight(.semibold))
@@ -174,20 +169,21 @@ private struct RuleSidebar: View {
             .padding()
     }
 
-    private func footerText(checking: Bool) -> String {
-        if checking { return "Sortieren nur ohne Prüfung" }
+    private func footerText(_ list: RuleListState) -> String {
+        if list.check != nil || list.isCheckPending { return "Sortieren nur ohne Prüfung" }
         if isFiltering { return "Sortieren nur ohne Filter" }
-        let count = model.config.rules.count
+        let count = list.ruleCount
         return "\(count == 1 ? "1 Regel" : "\(count) Regeln") · oben gewinnt"
     }
 
     /// Zeile unter dem Suchfeld im Prüfmodus: Modus und Umschalter „Als Text suchen“.
-    private var modeRow: some View {
+    private func modeRow(isPending: Bool) -> some View {
         HStack(spacing: 6) {
             Label("URL wird geprüft", systemImage: "link")
                 .font(DS.small)
                 .foregroundStyle(.secondary)
                 .labelStyle(.titleAndIcon)
+            if isPending { PendingSpinner() }
             Spacer(minLength: 4)
             TextLinkButton("Als Text suchen") { model.ruleQueryForcedText = model.ruleQuery }
                 .help("Inhalt des Suchfelds als Text in den Regeln suchen")
@@ -291,7 +287,7 @@ private struct RuleSidebar: View {
         let insertAt = model.ruleIndex(model.selectedRuleID).map { $0 + 1 } ?? model.config.rules.count
         model.insertRule(rule, at: insertAt, undoManager: undoManager, actionName: actionName)
         // Prüfmodus bleibt; trifft die neue Regel nicht, auf „Alle Regeln“ schalten.
-        if checking, !model.ruleList.contains(rule.id) { model.ruleCheckShowsAll = true }
+        if checking { model.revealInRuleList(rule.id) }
     }
 
     private func removeSelected() {
@@ -313,14 +309,14 @@ private struct RuleSidebar: View {
 /// Liste aus vorab berechneten Zeilen; Schreiben nur per ID über das Model.
 private struct RuleListView: View {
     @Bindable var model: AppModel
-    let rows: [RuleRowModel]
+    let list: RuleListState
     /// Umsortieren nur ohne Filter/Prüfung – in einer gefilterten Liste wäre das Ziel mehrdeutig.
     let canReorder: Bool
     let undoManager: UndoManager?
 
     var body: some View {
         List(selection: $model.selectedRuleID) {
-            ForEach(rows) { row in
+            ForEach(list.rows) { row in
                 RuleRow(row: row, model: model)
                     .equatable()
                     .tag(row.id)
@@ -337,7 +333,8 @@ private struct RuleListView: View {
         // Wechselt die Zeilenart (Chips ↔ Status-Zeile, „Nur Treffer“ ↔ „Alle Regeln“), baut die Liste
         // neu auf statt Zeilen anderer Höhe einzufügen: Das Einfügen löste in AppKit „reentrant
         // operation in its NSTableView delegate“ aus. Filtern, Löschen, Umsortieren diffen weiter.
-        .id(RuleListMode(checking: model.ruleCheckURL != nil, showsAll: model.ruleCheckShowsAll))
+        // Die Darstellungsart kommt aus demselben Stand wie die Zeilen, damit beide zusammen wechseln.
+        .id(RuleListMode(checking: list.check != nil, showsAll: list.showsAll))
     }
 }
 
@@ -423,7 +420,7 @@ private struct RuleCheckCard: View {
 
 /// Status einer Regel in der Liste im Prüfmodus.
 struct RuleCheckLine: Equatable {
-    enum Kind { case wins, shadowed, disabledMatch, pending, noMatch }
+    enum Kind { case wins, shadowed, disabledMatch, pending, noMatch, checking }
     let kind: Kind
     let text: String
 }
@@ -520,6 +517,7 @@ private struct RuleRow: View, Equatable {
             case .wins: ("checkmark", DS.green)
             case .shadowed: ("exclamationmark.triangle", DS.orange)
             case .pending: ("clock", DS.orange)
+            case .checking: ("hourglass", .secondary)
             case .disabledMatch, .noMatch: ("xmark", .secondary)
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {

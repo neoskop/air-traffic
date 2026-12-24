@@ -258,12 +258,11 @@ public enum SyncEngine {
                     localOnly.insert(rule.id)
                     continue
                 }
-                let entry: Entry
+                var entry: Entry
                 if let known = state.rules[rule.id] {
-                    let candidate = Entry(rule: exported, time: now)
-                    entry = known.hash == candidate.hash
-                        ? Entry(rule: exported, time: SyncClock.normalize(known.modifiedAt))
-                        : candidate
+                    entry = Entry(rule: exported, time: now)
+                    // Unverändert: nur den Zeitpunkt übernehmen, nicht noch einmal hashen.
+                    if entry.hash == known.hash { entry.time = SyncClock.normalize(known.modifiedAt) }
                 } else {
                     entry = Entry(rule: exported, time: unknownTime, unknown: isFirstSync)
                 }

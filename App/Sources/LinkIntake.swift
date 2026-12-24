@@ -115,12 +115,11 @@ final class LinkIntake {
         opener.execute(decision, context: context, sourceLabel: sourceLabel)
     }
 
-    /// Quell-App (aus dem aktuellen Apple Event), Modifier, laufende Apps.
+    /// Quell-App (aus dem aktuellen Apple Event) und Modifier.
     static func captureContext(sender: AppleEventSender) -> LinkContext {
         LinkContext(
             sourceBundleIdentifier: sender.bundleIdentifier,
-            modifiers: ModifierSet(NSEvent.modifierFlags),
-            runningBundleIdentifiers: Apps.runningBundleIdentifiers()
+            modifiers: ModifierSet(NSEvent.modifierFlags)
         )
     }
 

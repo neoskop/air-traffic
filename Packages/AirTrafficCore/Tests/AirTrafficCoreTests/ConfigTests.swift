@@ -261,6 +261,9 @@ struct ConfigTests {
         let url = ConfigStore.defaultFileURL(environment: ["AIRTRAFFIC_CONFIG_PATH": "/tmp/x/config.json"])
         #expect(url.path == "/tmp/x/config.json")
         let standard = ConfigStore.defaultFileURL(environment: [:])
+        #expect(ConfigStore.usesTestFile(environment: ["AIRTRAFFIC_CONFIG_PATH": "/tmp/x/config.json"]))
+        #expect(!ConfigStore.usesTestFile(environment: ["AIRTRAFFIC_CONFIG_PATH": ""]))
+        #expect(!ConfigStore.usesTestFile(environment: [:]))
         #expect(standard.path.hasSuffix("Library/Application Support/Air Traffic/config.json"))
     }
 }

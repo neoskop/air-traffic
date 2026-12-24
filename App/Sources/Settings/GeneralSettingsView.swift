@@ -2,16 +2,20 @@ import AirTrafficCore
 import AppKit
 import SwiftUI
 
-/// Einstellungen → Allgemein: Problem-Hinweis · Status · „Wenn keine Regel passt“ ·
+/// Einstellungen → Allgemein: Problem-Hinweis · Status · Start · „Wenn keine Regel passt“ ·
 /// KI-Assistent · iCloud-Sync · Darstellung · Import & Konfiguration. Safari, CLI & MCP und Updates haben eigene Tabs.
 struct GeneralSettingsView: View {
     @Bindable var model: AppModel
     @State private var isDefault = Apps.isAirTrafficDefaultBrowser
     @State private var defaultError: String?
+    /// Angebot nach „Als Standardbrowser festlegen“.
+    @State private var offersLoginItem = false
 
     var body: some View {
         SettingsPage {
             statusCard
+
+            LoginItemSettingsSection(item: model.loginItem)
 
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader(symbol: "arrow.right", title: "Wenn keine Regel passt")
@@ -33,6 +37,12 @@ struct GeneralSettingsView: View {
         .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh()
+        }
+        .alert("Air Traffic bei der Anmeldung starten?", isPresented: $offersLoginItem) {
+            Button(LoginItemSettingsSection.title) { model.loginItem?.setEnabled(true) }
+            Button("Nicht jetzt", role: .cancel) {}
+        } message: {
+            Text("Als Standardbrowser bekommt Air Traffic jeden Link. Läuft es schon, öffnet auch der erste Link nach einem Neustart ohne Wartezeit. Ändern kannst du das jederzeit unter Allgemein → Start.")
         }
     }
 
@@ -94,6 +104,7 @@ struct GeneralSettingsView: View {
 
     private func refresh() {
         isDefault = Apps.isAirTrafficDefaultBrowser
+        model.loginItem?.refresh()
     }
 
     /// Nur auf Knopfdruck – macOS fragt selbst nach.
@@ -112,6 +123,11 @@ struct GeneralSettingsView: View {
                     Task { @MainActor in
                         if let error { defaultError = "https: \(error.localizedDescription)" }
                         refresh()
+                        if let loginItem = model.loginItem {
+                            offersLoginItem = LoginStart.shouldOffer(
+                                becameDefaultBrowser: error == nil && isDefault, status: loginItem.status
+                            )
+                        }
                     }
                 }
             }

@@ -125,20 +125,6 @@ enum RuleText {
     }
 }
 
-// MARK: - Bindings
-
-extension Binding where Value: Sendable {
-    /// Element-Binding, das nach Löschen nicht abstürzt.
-    static func element(
-        of array: Binding<[Value]>, at index: Int, fallback: Value
-    ) -> Binding<Value> {
-        Binding(
-            get: { array.wrappedValue.indices.contains(index) ? array.wrappedValue[index] : fallback },
-            set: { if array.wrappedValue.indices.contains(index) { array.wrappedValue[index] = $0 } }
-        )
-    }
-}
-
 // MARK: - App-Auswahl
 
 /// Menü-Button: Browserliste + „Andere App …“.

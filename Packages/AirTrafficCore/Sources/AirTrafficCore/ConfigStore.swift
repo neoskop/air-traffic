@@ -26,6 +26,11 @@ public struct ConfigStore: Sendable {
         self.fileURL = fileURL
     }
 
+    /// Läuft die App mit einer Test-Datei (`AIRTRAFFIC_CONFIG_PATH`)? Dann ändert sie nichts am System.
+    public static func usesTestFile(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment[pathEnvironmentKey]?.isEmpty == false
+    }
+
     /// `AIRTRAFFIC_CONFIG_PATH` oder `~/Library/Application Support/Air Traffic/config.json`.
     public static func defaultFileURL(
         environment: [String: String] = ProcessInfo.processInfo.environment

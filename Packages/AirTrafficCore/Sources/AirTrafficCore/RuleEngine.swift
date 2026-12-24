@@ -131,14 +131,20 @@ public enum RuleEngine {
     /// `matches` folgt derselben Auswertung wie `decide` (Kurzschluss, Zeitlimit = trifft nicht);
     /// Bedingungen, die der Kurzschluss übersprungen hat, werden nur für die Anzeige nachgeholt.
     public static func test(rule: Rule, url: URL, context: LinkContext, config: Config) -> RuleTestResult {
-        let budget = MatchBudget()
+        test(rule: rule, url: url, context: context, rules: config.rules, budget: MatchBudget())
+    }
+
+    /// Wie `test(rule:url:context:config:)`, mit vorgegebenem Budget.
+    static func test(
+        rule: Rule, url: URL, context: LinkContext, rules: [Rule], budget: MatchBudget
+    ) -> RuleTestResult {
         let subject = MatchSubject(url)
         let evaluation = evaluateRule(rule, subject: subject, context: context, budget: budget)
 
         // Erste frühere aktivierte Regel, die trifft (wie `decide` mit voller Config).
         var shadowedBy: UUID?
-        if let ownIndex = config.rules.firstIndex(where: { $0.id == rule.id }) {
-            shadowedBy = config.rules[..<ownIndex].first { stored in
+        if let ownIndex = rules.firstIndex(where: { $0.id == rule.id }) {
+            shadowedBy = rules[..<ownIndex].first { stored in
                 guard let earlier = stored.effective, earlier.enabled else { return false }
                 return evaluateRule(earlier, subject: subject, context: context, budget: budget).matches
             }?.id

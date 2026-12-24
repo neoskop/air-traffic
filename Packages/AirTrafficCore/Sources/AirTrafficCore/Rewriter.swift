@@ -109,8 +109,8 @@ public enum Rewriter {
     }
 
     /// Erster Treffer von `rewrite.pattern` in `input`, mit Regex aus dem Cache und Zeitbudget.
-    /// Die App-Schicht ruft `NSRegularExpression` nie selbst auf: ein Abgleich ohne Budget im
-    /// SwiftUI-`body` kann bei katastrophalem Backtracking den Main-Thread einfrieren.
+    /// Die App-Schicht ruft `NSRegularExpression` nie selbst auf: ein Abgleich ohne Budget kann bei
+    /// katastrophalem Backtracking den Main-Thread einfrieren.
     public static func previewMatch(
         for rewrite: Rewrite, in input: String, budget: MatchBudget = MatchBudget(MatchLimits.previewBudget)
     ) -> PreviewMatch {

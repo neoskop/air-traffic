@@ -47,6 +47,7 @@ struct RegexAssistantSheet: View {
     @State private var isRunning = false
     /// Schon übernommen: ein Doppelklick darf nicht zweimal einfügen.
     @State private var applied = false
+    @State private var evaluation = ViewEvaluation<RegexValidationInput, RegexValidation> { $0.result(budget: $1) }
 
     init(
         request: RegexAssistantRequest,
@@ -65,15 +66,15 @@ struct RegexAssistantSheet: View {
     private var examples: [String] { RegexAssistant.examples(from: examplesText) }
     private var hasResult: Bool { conversation != nil }
 
-    /// Live-Prüfung der (ggf. bearbeiteten) Werte.
-    private var validation: RegexValidation {
-        RegexAssistant.validate(
+    /// Live-Prüfung der (ggf. bearbeiteten) Werte; ein langsames Muster rechnet im Hintergrund weiter.
+    private var validation: LiveEvaluation<RegexValidationInput, RegexValidation>.Value {
+        evaluation.value(for: RegexValidationInput(
             pattern: pattern,
             template: isRewrite ? template : nil,
             caseSensitive: request.caseSensitive,
             mode: request.mode,
             examples: examples
-        )
+        ))
     }
 
     var body: some View {
@@ -84,13 +85,13 @@ struct RegexAssistantSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     inputSection
-                    if let validation { resultSection(validation) }
+                    if let validation { resultSection(validation.latest, isPending: validation.isPending) }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 10)
                 .padding(.bottom, 14)
             }
-            footer(validation)
+            footer(canApply: validation?.isPending == false && validation?.latest?.patternCompiles == true)
         }
         .frame(width: 640)
         .frame(minHeight: 420, idealHeight: 620, maxHeight: 620)
@@ -168,18 +169,20 @@ struct RegexAssistantSheet: View {
 
     // MARK: Ergebnis
 
-    @ViewBuilder private func resultSection(_ validation: RegexValidation) -> some View {
+    /// `validation` gehört bei `isPending` zu älteren Werten; nil = es gibt noch kein Ergebnis.
+    @ViewBuilder private func resultSection(_ validation: RegexValidation?, isPending: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 sectionTitle("Ergebnis")
                 if repaired {
                     StatusPill(.neutral, "einmal automatisch nachgebessert", symbol: "wrench.adjustable", small: true)
                 }
+                if isPending { PendingSpinner() }
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     fieldLabel("Muster")
-                    DSTextField("Muster", text: $pattern, mono: true, isError: !validation.patternCompiles,
+                    DSTextField("Muster", text: $pattern, mono: true, isError: validation?.patternCompiles == false,
                                 onFocusChange: trackFocus("pattern"))
                 }
                 if isRewrite {
@@ -197,25 +200,15 @@ struct RegexAssistantSheet: View {
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if unresolved, !validation.isValid {
-                        StatusPill(.warning, "Auch nach Reparatur nicht fehlerfrei – bitte prüfen", small: true)
-                    }
-                    ForEach(validation.problems.map(\.germanDescription), id: \.self) { problem in
-                        Label(problem, systemImage: "exclamationmark.circle")
-                            .font(DS.small)
-                            .foregroundStyle(DS.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    ForEach(validation.hints, id: \.self) { hint in
-                        Label(hint, systemImage: "info.circle")
-                            .font(DS.small)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    if let validation {
+                        messages(validation).modifier(StaleResult(isStale: isPending))
+                    } else {
+                        StatusPill(.neutral, "Wird geprüft …", symbol: "hourglass", small: true)
                     }
                 }
                 .padding(.leading, 60)
 
-                exampleTable(validation.results)
+                if let validation { exampleTable(validation.results).modifier(StaleResult(isStale: isPending)) }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -236,6 +229,24 @@ struct RegexAssistantSheet: View {
                 Button("Verfeinern", action: refine)
                     .disabled(isRunning || refineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+        }
+    }
+
+    @ViewBuilder private func messages(_ validation: RegexValidation) -> some View {
+        if unresolved, !validation.isValid {
+            StatusPill(.warning, "Auch nach Reparatur nicht fehlerfrei – bitte prüfen", small: true)
+        }
+        ForEach(validation.problems.map(\.germanDescription), id: \.self) { problem in
+            Label(problem, systemImage: "exclamationmark.circle")
+                .font(DS.small)
+                .foregroundStyle(DS.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        ForEach(validation.hints, id: \.self) { hint in
+            Label(hint, systemImage: "info.circle")
+                .font(DS.small)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -296,7 +307,7 @@ struct RegexAssistantSheet: View {
 
     // MARK: Fußzeile
 
-    private func footer(_ validation: RegexValidation?) -> some View {
+    private func footer(canApply: Bool) -> some View {
         HStack(spacing: 8) {
             Text("Beispiele und Beschreibung gehen an \(recipient).")
                 .font(DS.small)
@@ -317,7 +328,7 @@ struct RegexAssistantSheet: View {
             .buttonStyle(.borderedProminent)
             // ⏎ übernimmt nur, solange kein Eingabefeld fokussiert ist (dort bleibt ⏎ Zeilenumbruch/Absenden).
             .keyboardShortcut(inputFocused ? nil : .defaultAction)
-            .disabled(applied || isRunning || validation?.patternCompiles != true)
+            .disabled(applied || isRunning || !canApply)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)

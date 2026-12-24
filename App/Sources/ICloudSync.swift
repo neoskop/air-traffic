@@ -27,6 +27,8 @@ final class ICloudSync {
     static let debounce: Duration = .seconds(2)
     /// Rückfall, falls eine Ordner-Benachrichtigung ausbleibt.
     static let fallbackInterval: Duration = .seconds(300)
+    /// So oft wird neu gemergt, wenn sich die Konfiguration währenddessen ändert; danach auf dem Main Thread.
+    static let maxDetachedMerges = 3
     /// Wartezeiten nach fehlgeschlagener Übernahme (Sicherung oder Speichern): 5 s → 30 s → 5 min.
     static let backoff: [Duration] = [.seconds(5), .seconds(30), .seconds(300)]
 
@@ -54,6 +56,8 @@ final class ICloudSync {
     @ObservationIgnored private var adoptionFailures = 0
     /// Vor diesem Zeitpunkt startet keine automatische Runde (Backoff); „Jetzt synchronisieren“ gilt sofort.
     @ObservationIgnored private var backoffUntil: ContinuousClock.Instant?
+    /// Letzte vollständige Runde; `nil` = die nächste ist vollständig.
+    @ObservationIgnored private var lastRound: SyncRoundMemo?
     /// Zählt Ein- und Ausschalten: Eine Runde, die während eines `await` davon überholt wurde, speichert nichts.
     @ObservationIgnored private var generation = 0
     /// Konfliktversionen, die sich in dieser Sitzung nicht auflösen ließen: schon eingemischt, werden
@@ -102,6 +106,7 @@ final class ICloudSync {
         }
         state = next
         generation += 1
+        lastRound = nil
         resetBackoff()
         Log.sync.info("iCloud-Sync \(enabled ? "eingeschaltet" : "ausgeschaltet", privacy: .public)")
         if enabled {
@@ -179,8 +184,9 @@ final class ICloudSync {
         watcher = ConfigFileWatcher(fileURL: fileStore.fileURL) { [weak self] in self?.scheduleSync() }
     }
 
-    /// Eine Runde: ausstehendes Speichern schreiben → `sync.json` abseits des Main Threads lesen → mergen →
-    /// lokale Änderungen sichern und sofort speichern → Sync-Zustand schreiben → `sync.json` schreiben.
+    /// Eine Runde: ausstehendes Speichern schreiben → `sync.json` lesen → mergen (beides abseits des Main
+    /// Threads) → lokale Änderungen sichern und sofort speichern → Sync-Zustand schreiben → `sync.json`
+    /// schreiben. Hat sich seit der letzten Runde auf keiner Seite etwas geändert, endet sie nach dem Lesen.
     /// Beim ersten Sync ohne gelesene Datei wird der Zustand erst nach erfolgreichem Anlegen gespeichert.
     private func runRound() async {
         guard canRun else { return }
@@ -240,20 +246,32 @@ final class ICloudSync {
             Log.sync.error("Konfliktversion übersprungen: \(skipped, privacy: .private)")
         }
         let conflicts = read.snapshot.conflicts.filter { !unresolvableConflicts.contains($0.url.standardizedFileURL) }
+        if let lastRound, lastRound.covers(
+            config: model.config, remoteFingerprint: read.snapshot.fingerprint, hasConflicts: !conflicts.isEmpty, now: Date()
+        ) {
+            // Nur für die Anzeige; auf die Platte kommt der Zeitpunkt mit der nächsten vollständigen Runde.
+            state.lastSyncedAt = SyncClock.normalize(Date())
+            resetBackoff()
+            Log.sync.debug("Sync-Runde übersprungen: beide Seiten unverändert")
+            status = .synced
+            return
+        }
+        // Gilt erst wieder, wenn diese Runde vollständig durch ist.
+        lastRound = nil
+
         let documents = (read.snapshot.document.map { [$0] } ?? []) + conflicts.map(\.document)
         let commit = SyncStateCommit.plan(previous: state, readRemoteDocument: read.snapshot.document != nil)
         let device = SyncDevice(deviceID: state.deviceID, name: read.deviceName)
-        let result = SyncEngine.sync(config: model.config, state: state, remote: documents, device: device, now: Date())
-
-        // Grenzen vor allem anderen: Was nicht geschrieben werden darf, wird auch nicht übernommen.
-        if result.remoteChanged {
-            do {
-                _ = try SyncFileStore.encodeForWriting(result.document)
-            } catch {
-                fail(error)
-                return
-            }
+        let result: SyncResult
+        do {
+            guard let merged = try await merge(documents, device: device, roundGeneration: roundGeneration) else { return }
+            result = merged
+        } catch {
+            // Bei einem Abbruch (ausgeschaltet) zählt der Fehler nicht mehr.
+            if isCurrent(roundGeneration) { fail(error) }
+            return
         }
+        // Ab hier bis nach `adoptSynced` kein `await`: `result` passt genau zum jetzigen `model.config`.
 
         if result.localChanged {
             switch model.adoptSynced(result.config, summary: result.summary.text) {
@@ -308,11 +326,45 @@ final class ICloudSync {
             guard isCurrent(roundGeneration) else { return }
         }
 
+        lastRound = SyncRoundMemo(
+            readFingerprint: read.snapshot.fingerprint, written: written, config: result.config, completedAt: Date()
+        )
         resetBackoff()
         Log.sync.info(
             "Sync-Runde fertig: lokal \(result.localChanged ? result.summary.text : "unverändert", privacy: .public), iCloud \(result.remoteChanged ? "geschrieben" : "unverändert", privacy: .public), Regeln: \(result.document.rules.count)"
         )
         status = retryAfter == nil ? .synced : .running
+    }
+
+    /// Merge abseits des Main Threads, samt Prüfung der Grenzen: Was nicht geschrieben werden darf, wird auch
+    /// nicht übernommen. Das Ergebnis gehört immer zum aktuellen `model.config`; ändert es sich während des
+    /// Rechnens, wird mit dem neuen Stand noch einmal gemergt. `nil` = Runde ist überholt.
+    private func merge(
+        _ documents: [SyncDocument], device: SyncDevice, roundGeneration: Int
+    ) async throws -> SyncResult? {
+        let state = state
+        for _ in 0..<ICloudSync.maxDetachedMerges {
+            let config = model.config
+            let result = try await Task.detached(priority: .utility) {
+                try ICloudSync.mergeChecked(config: config, state: state, remote: documents, device: device)
+            }.value
+            guard isCurrent(roundGeneration) else { return nil }
+            if model.config == config { return result }
+            // Inzwischen geändert (Einstellungen, Kommandozeile): erst auf die Platte, dann neu mergen.
+            if debounceTask != nil { needsAnotherRound = true }
+            flushModel()
+            guard isCurrent(roundGeneration) else { return nil }
+        }
+        // Es wird ununterbrochen geändert (Tippen): einmal ohne Unterbrechung.
+        return try ICloudSync.mergeChecked(config: model.config, state: state, remote: documents, device: device)
+    }
+
+    private nonisolated static func mergeChecked(
+        config: Config, state: SyncState, remote: [SyncDocument], device: SyncDevice
+    ) throws -> SyncResult {
+        let result = SyncEngine.sync(config: config, state: state, remote: remote, device: device, now: Date())
+        if result.remoteChanged { _ = try SyncFileStore.encodeForWriting(result.document) }
+        return result
     }
 
     /// `false` = Fehler (steht im Status).

@@ -126,6 +126,8 @@ final class ChooserController: NSObject, NSWindowDelegate {
     private var previousApp: NSRunningApplication?
     /// Nach dem Schließen des Panels (z. B. wartendes Update installieren).
     var onClose: (() -> Void)?
+    /// Es wurde schon ein Panel gebaut (gezeigt oder vorbereitet).
+    private var isWarm = false
 
     /// Panel offen oder weitere Anfragen in der Warteschlange.
     var isShowing: Bool { panel != nil || !queue.isEmpty }
@@ -152,10 +154,35 @@ final class ChooserController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Baut das Auswahlfenster einmal unsichtbar auf und verwirft es wieder. Der erste Aufbau lädt SwiftUI,
+    /// Schriften und App-Symbole und dauert ein Mehrfaches jedes weiteren; so fällt das in eine ruhige
+    /// Sekunde nach dem Start statt auf den ersten Klick. Nur wenn die Konfiguration das Fenster überhaupt nutzt.
+    func prewarm() {
+        guard !isWarm, !isShowing, model.config.canPrompt,
+              let url = URL(string: "https://www.example.com/pfad/seite?name=wert") else { return }
+        isWarm = true
+        // Pool, damit der Aufbau gleich wieder freigegeben wird.
+        autoreleasepool {
+            let request = ChooserRequest(url: url, sourceBundleIdentifier: "com.apple.finder", scope: .all)
+            let state = ChooserState(request: request, browsers: model.effectiveBrowsers)
+            let panel = Self.makePanel(content: ChooserView(
+                state: state,
+                maxWidth: Self.maxContentWidth,
+                animatesIn: false,
+                onOpen: { _ in }, onFieldSubmit: {}, onFieldEscape: {}, onFocusField: {}, registerField: { _ in }
+            ))
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            panel.contentViewController = nil
+        }
+        Log.chooser.info("Auswahlfenster vorbereitet")
+    }
+
     private func showNext() {
         // Höchstens ein Panel: ein verzögertes `showNext` nach `close` darf kein zweites öffnen.
         guard panel == nil, !queue.isEmpty else { return }
         let request = queue.removeFirst()
+        isWarm = true
         shownURL = request.url
         shownAt = Date()
 
@@ -170,31 +197,16 @@ final class ChooserController: NSObject, NSWindowDelegate {
         }
         self.state = state
 
-        let maxWidth = (Self.screenUnderMouse()?.visibleFrame.width).map { $0 - 80 } ?? 900
-        let view = ChooserView(
+        let panel = Self.makePanel(content: ChooserView(
             state: state,
-            maxWidth: maxWidth,
+            maxWidth: Self.maxContentWidth,
             onOpen: { [weak self] index in self?.open(index: index) },
             onFieldSubmit: { [weak self] in self?.open(index: nil) },
             onFieldEscape: { [weak self] in self?.leaveURLField() },
             onFocusField: { [weak self] in self?.focusURLField() },
             registerField: { [weak self] field in self?.urlField = field }
-        )
-        let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = [.preferredContentSize]
-
-        let panel = ChooserPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 240))
-        // Transparentes Panel; Form, Glas/Material und Radius kommen aus dem SwiftUI-Inhalt.
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.isReleasedWhenClosed = false
-        panel.contentViewController = hosting
-        hosting.view.wantsLayer = true
-        hosting.view.layer?.backgroundColor = .clear
+        ))
         panel.delegate = self
-        panel.setContentSize(hosting.view.fittingSize)
         center(panel)
         panel.invalidateShadow()
         self.panel = panel
@@ -214,6 +226,29 @@ final class ChooserController: NSObject, NSWindowDelegate {
         Log.chooser.info(
             "Chooser gezeigt (\(browsers.count) Browser), Key: \(panel.isKeyWindow), aktiver Space: \(panel.isOnActiveSpace), Air Traffic vorne: \(Self.isFrontmost), vorher vorne: \(front.map(Self.name) ?? "?", privacy: .public)"
         )
+    }
+
+    /// Fertig bemessenes Panel, noch nicht gezeigt.
+    private static func makePanel(content: ChooserView) -> ChooserPanel {
+        let hosting = NSHostingController(rootView: content)
+        hosting.sizingOptions = [.preferredContentSize]
+
+        let panel = ChooserPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 240))
+        // Transparentes Panel; Form, Glas/Material und Radius kommen aus dem SwiftUI-Inhalt.
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.contentViewController = hosting
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = .clear
+        panel.setContentSize(hosting.view.fittingSize)
+        return panel
+    }
+
+    private static var maxContentWidth: CGFloat {
+        (screenUnderMouse()?.visibleFrame.width).map { $0 - 80 } ?? 900
     }
 
     private static var isFrontmost: Bool {

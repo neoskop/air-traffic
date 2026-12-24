@@ -40,6 +40,11 @@ final class AppModel {
         didSet {
             if config != oldValue, !isApplyingExternalChange { scheduleSave() }
             if config.appearance != oldValue.appearance { applyAppearanceIfEnabled() }
+            switch RuleListRefresh.needed(from: oldValue, to: config) {
+            case .none: break
+            case .deferred: refreshRuleListSoon()
+            case .immediate: refreshRuleList()
+            }
         }
     }
 
@@ -89,19 +94,29 @@ final class AppModel {
             // „Als Text suchen“ gilt nur für den Inhalt, für den es gewählt wurde.
             if ruleQueryForcedText != nil, ruleQueryForcedText != ruleQuery { ruleQueryForcedText = nil }
             resetRuleCheckIfInactive()
+            if ruleQuery != oldValue { refreshRuleList() }
         }
     }
 
     /// Inhalt, für den „Als Text suchen“ gewählt wurde; nil = automatische Erkennung.
     var ruleQueryForcedText: String? {
-        didSet { resetRuleCheckIfInactive() }
+        didSet {
+            resetRuleCheckIfInactive()
+            if ruleQueryForcedText != oldValue { refreshRuleList() }
+        }
     }
 
     /// Prüfmodus: „Alle Regeln“ statt „Nur Treffer“.
-    var ruleCheckShowsAll = false
+    var ruleCheckShowsAll = false {
+        didSet { if ruleCheckShowsAll != oldValue { refreshRuleList() } }
+    }
     /// Simulation im Prüfmodus (Quell-App, Modifier); gilt für Liste und Editor.
-    var ruleCheckSource = ""
-    var ruleCheckModifiers: ModifierSet = []
+    var ruleCheckSource = "" {
+        didSet { if ruleCheckSource != oldValue { refreshRuleList() } }
+    }
+    var ruleCheckModifiers: ModifierSet = [] {
+        didSet { if ruleCheckModifiers != oldValue { refreshRuleList() } }
+    }
 
     /// Geprüfte URL, wenn das Suchfeld eine vollständige URL enthält und nicht als Text erzwungen ist.
     var ruleCheckURL: URL? {
@@ -141,6 +156,11 @@ final class AppModel {
 
     /// Sparkle-Updater; `nil` in `--snapshot` und Debug-Schaltern.
     @ObservationIgnored var updates: UpdateController?
+
+    /// Start bei der Anmeldung; `nil` in `--snapshot`, Debug-Schaltern und mit Test-Datei. Fragt das System ab,
+    /// deshalb erst kurz nach dem App-Start oder beim Öffnen der Einstellungen angelegt.
+    @ObservationIgnored private(set) lazy var loginItem: LoginItem? =
+        persists && !ConfigStore.usesTestFile() ? LoginItem() : nil
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
 
@@ -197,6 +217,8 @@ final class AppModel {
                 problem = "Konfiguration konnte nicht gelesen werden (\(error.localizedDescription)). Es gelten keine Regeln, und Änderungen werden nicht gespeichert."
             }
         }
+        ruleCheck.onChange = { [weak self] in self?.refreshRuleList() }
+        refreshRuleList()
         refreshAssistantKey()
         if persists {
             watcher = ConfigFileWatcher(fileURL: store.fileURL) { [weak self] in self?.checkForExternalChange() }
@@ -221,6 +243,9 @@ final class AppModel {
 
     // MARK: Regeln per ID
 
+    /// Aktueller Stand für Bindungen: Wer hiermit liest, wird nicht bei jeder Änderung an `config` neu gebaut.
+    func untrackedRule(_ id: UUID) -> Rule? { _config.rules.first { $0.id == id } }
+
     @ObservationIgnored private var indexCache: (rules: [Rule], index: [UUID: Int])?
 
     /// Index einer Regel über ein zwischengespeichertes `id → index`-Dictionary.
@@ -242,37 +267,69 @@ final class AppModel {
         config.rules[index] = rule
     }
 
-    /// Bindung an eine Regel per ID; ist sie weg, liefert sie `fallback` und schreibt nichts.
-    func ruleBinding(_ id: UUID, fallback: Rule) -> Binding<Rule> {
-        Binding(
-            get: { [weak self] in self?.rule(withID: id) ?? fallback },
-            set: { [weak self] new in self?.updateRule(id) { $0 = new } }
-        )
-    }
-
     // MARK: Liste im Tab „Regeln“
 
-    @ObservationIgnored private var ruleListCache: (key: RuleListKey, state: RuleListState)?
+    /// Sichtbare Zeilen samt URL-Prüfung und allem, was die Seitenleiste sonst aus der Konfiguration braucht.
+    ///
+    /// Gespeicherter Stand statt Berechnung im `body`: Die Seitenleiste hängt so nur von diesem Wert ab und
+    /// nicht von jedem Zeichen, das im Editor getippt wird. Struktur (Zeilen, Reihenfolge, An/Aus, Aktion,
+    /// Freigabe) stimmt immer sofort, reine Textänderungen ziehen nach einer kurzen Tipppause nach.
+    private(set) var ruleList = RuleListState()
+    /// Tipppause, nach der die Liste reine Textänderungen übernimmt.
+    static let ruleListDelay: Duration = .milliseconds(150)
+    @ObservationIgnored private var ruleListTask: Task<Void, Never>?
+    /// Neu angelegte Regel, die nach der laufenden Prüfung sichtbar bleiben soll.
+    @ObservationIgnored private var ruleToReveal: UUID?
+    @ObservationIgnored private let ruleCheck = LiveEvaluation<RuleCheckInput, RuleCheckResult> { $0.result(budget: $1) }
 
-    /// Sichtbare Zeilen samt URL-Prüfung; nur neu berechnet, wenn sich Konfiguration, Suchtext,
-    /// Prüf-URL, Simulation oder Ansicht ändern.
-    var ruleList: RuleListState {
-        let key = RuleListKey(
-            config: config,
-            query: ruleQuery,
-            checkURL: ruleCheckURL,
-            context: ruleCheckContext,
-            showsAll: ruleCheckShowsAll
-        )
-        if let cache = ruleListCache, cache.key == key { return cache.state }
-        let state = RuleListState.make(key)
-        ruleListCache = (key, state)
-        return state
+    private func refreshRuleListSoon() {
+        ruleListTask?.cancel()
+        ruleListTask = Task { [weak self] in
+            try? await Task.sleep(for: AppModel.ruleListDelay)
+            guard !Task.isCancelled else { return }
+            self?.refreshRuleList()
+        }
+    }
+
+    private func refreshRuleList() {
+        ruleListTask?.cancel()
+        ruleListTask = nil
+        let next: RuleListState
+        if let url = ruleCheckURL {
+            let check = ruleCheck.value(for: RuleCheckInput(url: url, context: ruleCheckContext, config: config))
+            next = RuleListState.checking(config, result: check.latest, isPending: check.isPending, showsAll: ruleCheckShowsAll)
+        } else {
+            ruleCheck.reset()
+            ruleToReveal = nil
+            next = RuleListState.searching(config, query: ruleQuery)
+        }
+        if next != ruleList { ruleList = next }
+        if !next.isCheckPending, let id = ruleToReveal {
+            ruleToReveal = nil
+            if !next.contains(id) { ruleCheckShowsAll = true }
+        }
+    }
+
+    /// Übernimmt noch ausstehende Textänderungen in die Liste, bevor sich etwas auf ihre Zeilen stützt.
+    private func flushRuleList() {
+        if ruleListTask != nil { refreshRuleList() }
+    }
+
+    /// Sorgt dafür, dass die Regel in der Liste steht: im Prüfmodus notfalls über „Alle Regeln“ (bei
+    /// laufender Prüfung nach deren Ergebnis), sonst durch Leeren der Suche.
+    func revealInRuleList(_ id: UUID) {
+        flushRuleList()
+        if ruleList.isCheckPending {
+            ruleToReveal = id
+        } else if !ruleList.contains(id) {
+            if ruleCheckURL != nil { ruleCheckShowsAll = true } else { ruleQuery = "" }
+        }
     }
 
     /// Nächste Auswahl nach dem Entfernen: aus den sichtbaren Regeln.
     private func selectionAfterRemoving(_ id: UUID) -> UUID? {
-        RuleListEditing.selection(afterRemoving: id, visible: ruleList.rows.map(\.id))
+        flushRuleList()
+        return RuleListEditing.selection(afterRemoving: id, visible: ruleList.rows.map(\.id))
     }
 
     // MARK: Löschen, Duplizieren, Umsortieren mit Rückgängig
@@ -711,15 +768,6 @@ struct CLIStatus: Equatable {
 
 // MARK: - Zeilenmodelle der Regel-Liste
 
-/// Eingaben, von denen die Regel-Liste abhängt.
-struct RuleListKey: Equatable {
-    var config: Config
-    var query: String
-    var checkURL: URL?
-    var context: LinkContext
-    var showsAll: Bool
-}
-
 /// Eine sichtbare Zeile: Wert der Regel, Position und (im Prüfmodus) Status-Zeile.
 struct RuleRowModel: Identifiable, Equatable {
     var rule: Rule
@@ -728,31 +776,68 @@ struct RuleRowModel: Identifiable, Equatable {
     var id: UUID { rule.id }
 }
 
-/// Vorab berechnete Liste: URL-Prüfung bzw. Textfilter, Zeilen in Anzeigereihenfolge.
+/// Vorab berechnete Seitenleiste: URL-Prüfung bzw. Textfilter, Zeilen in Anzeigereihenfolge.
 struct RuleListState: Equatable {
+    /// Ergebnis der URL-Prüfung; nil = Textsuche, oder es gibt noch keins (`isCheckPending`).
     var check: RuleCheckResult?
-    var rows: [RuleRowModel]
+    /// Die URL-Prüfung läuft im Hintergrund; `check` und die Status-Zeilen sind bis dahin vom letzten Stand.
+    var isCheckPending = false
+    /// „Alle Regeln“ im Prüfmodus.
+    var showsAll = false
+    var rows: [RuleRowModel] = []
     /// Position (1-basiert) je Regel, für „Regel n greift zuerst“.
-    var positions: [UUID: Int]
+    var positions: [UUID: Int] = [:]
+    var ruleCount = 0
+    /// Regeln, die auf Freigabe warten.
+    var pendingCount = 0
+    /// Regel, die für die geprüfte URL greift.
+    var winner: Rule?
+    var defaultAction: Action = .prompt(.all)
+    /// Links aus der Safari-Erweiterung verhalten sich anders als die URL-Prüfung zeigt.
+    var hasExtensionSettings = false
 
     func contains(_ id: UUID) -> Bool { rows.contains { $0.id == id } }
 
-    static func make(_ key: RuleListKey) -> RuleListState {
-        let rules = key.config.rules
-        let positions = Dictionary(rules.enumerated().map { ($1.id, $0 + 1) }, uniquingKeysWith: { a, _ in a })
-        guard let url = key.checkURL else {
-            let rows = RuleSearch.filter(rules, query: key.query).map {
-                RuleRowModel(rule: $0, position: positions[$0.id] ?? 0, checkLine: nil)
-            }
-            return RuleListState(check: nil, rows: rows, positions: positions)
+    private init(_ config: Config) {
+        positions = Dictionary(config.rules.enumerated().map { ($1.id, $0 + 1) }, uniquingKeysWith: { a, _ in a })
+        ruleCount = config.rules.count
+        pendingCount = RuleApproval.pendingCount(in: config)
+        defaultAction = config.defaultAction
+        hasExtensionSettings = (config.extensionSettings ?? ExtensionSettings()) != ExtensionSettings()
+    }
+
+    init() {}
+
+    /// Textsuche (leer = alle Regeln).
+    static func searching(_ config: Config, query: String) -> RuleListState {
+        var state = RuleListState(config)
+        state.rows = RuleSearch.filter(config.rules, query: query).map {
+            RuleRowModel(rule: $0, position: state.positions[$0.id] ?? 0, checkLine: nil)
         }
-        let check = RuleEngine.check(url: url, context: key.context, config: key.config)
-        let rows = zip(rules, check.entries)
-            .filter { key.showsAll || $0.1.matches }
-            .map { rule, entry in
-                RuleRowModel(rule: rule, position: entry.position, checkLine: checkLine(for: rule, entry: entry, in: check, positions: positions))
-            }
-        return RuleListState(check: check, rows: rows, positions: positions)
+        return state
+    }
+
+    /// URL-Prüfung. Die Zeilen folgen immer den aktuellen Regeln, `result` darf bei laufender Prüfung älter
+    /// sein. Ohne jedes Ergebnis bleiben alle Regeln ohne Status stehen, statt kurz leer zu sein.
+    static func checking(_ config: Config, result: RuleCheckResult?, isPending: Bool, showsAll: Bool) -> RuleListState {
+        guard let result else {
+            var state = searching(config, query: "")
+            state.isCheckPending = isPending
+            return state
+        }
+        var state = RuleListState(config)
+        state.check = result
+        state.isCheckPending = isPending
+        state.showsAll = showsAll
+        state.winner = result.winner(in: config.rules)
+        state.rows = result.rows(for: config.rules, showsAll: showsAll).map { row in
+            RuleRowModel(
+                rule: row.rule, position: row.position,
+                checkLine: row.entry.map { checkLine(for: row.rule, entry: $0, in: result, positions: state.positions) }
+                    ?? RuleCheckLine(kind: .checking, text: "wird geprüft …")
+            )
+        }
+        return state
     }
 
     /// Status-Zeile einer Regel im Prüfmodus.

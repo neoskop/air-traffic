@@ -122,17 +122,24 @@ enum Apps {
         return result
     }
 
-    static func runningBundleIdentifiers() -> Set<String> {
-        Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-    }
-
+    /// Fragt gezielt nach der Bundle-ID. Alle laufenden Apps durchzugehen kostet jedes Mal über 10 ms, weil
+    /// deren Bundle-IDs einzeln geholt werden.
     static func isRunning(_ ref: AppRef) -> Bool {
-        let running = NSWorkspace.shared.runningApplications
         if let id = ref.bundleIdentifier {
-            return running.contains { $0.bundleIdentifier?.caseInsensitiveCompare(id) == .orderedSame }
+            if isRunning(bundleIdentifier: id) { return true }
+            // Die Abfrage unterscheidet Groß- und Kleinschreibung, die Angabe in der Konfiguration muss nicht
+            // exakt sein (Import, Kommandozeile): mit der Schreibweise der installierten App noch einmal.
+            guard let actual = url(for: ref).flatMap({ Bundle(url: $0)?.bundleIdentifier }),
+                  actual != id, actual.caseInsensitiveCompare(id) == .orderedSame
+            else { return false }
+            return isRunning(bundleIdentifier: actual)
         }
         let path = (ref.path as NSString).standardizingPath
-        return running.contains { $0.bundleURL?.standardizedFileURL.path(percentEncoded: false) == path }
+        return NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL.path(percentEncoded: false) == path }
+    }
+
+    private static func isRunning(bundleIdentifier id: String) -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty
     }
 
     static var isAirTrafficDefaultBrowser: Bool {

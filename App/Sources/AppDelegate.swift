@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return controller
     }
 
+    /// Auswahlfenster erst vorbereiten, wenn ein Kaltstart per Link abgearbeitet ist.
+    private static let prewarmDelay: Duration = .seconds(2)
+
     /// Kam seit dem Start ein Link? Dann beim Kaltstart kein Einstellungsfenster.
     private var receivedLink = false
 
@@ -52,11 +55,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.app.info("Gestartet, Konfiguration: \(self.model.store.fileURL.path, privacy: .public)")
+        // Jetzt lesen: Nur hier ist das Start-Ereignis noch das aktuelle.
+        let launchedAtLogin = LoginItem.launchedAtLogin
         iCloudSync.start()
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard let self, !self.receivedLink else { return }
+            guard let self, LoginStart.showsSettings(receivedLink: receivedLink, launchedAtLogin: launchedAtLogin) else { return }
             self.showSettings()
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: AppDelegate.prewarmDelay)
+            // Legt fest, ob macOS die App beim Anmelden selbst wieder öffnen darf (`LoginItem.updateRelaunch`).
+            _ = self?.model.loginItem
+            self?.chooser.prewarm()
         }
     }
 
