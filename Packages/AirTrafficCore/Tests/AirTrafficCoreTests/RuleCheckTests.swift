@@ -178,3 +178,55 @@ struct RuleCheckTests {
         #expect(r.decision.matchedRuleID == always.id)
     }
 }
+
+@Suite("URL-Prüfung: Zuordnung zu den aktuellen Regeln")
+struct RuleCheckRowTests {
+    private let hit = Rule(name: "Trifft", conditions: [.host(TextMatch(op: .equals, value: "github.com"))])
+    private let later = Rule(name: "Trifft später", conditions: [.host(TextMatch(op: .contains, value: "github"))])
+    private let miss = Rule(name: "Trifft nicht", conditions: [.host(TextMatch(op: .equals, value: "example.com"))])
+
+    private var result: RuleCheckResult {
+        RuleEngine.check(
+            url: URL(string: "https://github.com/acme")!, context: LinkContext(), config: Config(rules: [miss, hit, later])
+        )
+    }
+
+    @Test func currentResult() {
+        let rules = [miss, hit, later]
+        #expect(result.rows(for: rules, showsAll: false).map(\.rule.name) == ["Trifft", "Trifft später"])
+        let all = result.rows(for: rules, showsAll: true)
+        #expect(all.map(\.position) == [1, 2, 3])
+        #expect(all.map(\.entry) == result.entries)
+        #expect(result.winner(in: rules)?.id == hit.id)
+    }
+
+    /// Verschoben, während neu geprüft wird: Jede Regel behält ihren eigenen Eintrag.
+    @Test func movedRulesKeepTheirEntry() {
+        let rows = result.rows(for: [later, miss, hit], showsAll: true)
+        #expect(rows.map(\.position) == [1, 2, 3])
+        #expect(rows.map { $0.entry?.ruleID } == [later.id, miss.id, hit.id])
+        #expect(rows.map { $0.entry?.matches } == [true, false, true])
+    }
+
+    @Test func deletedRulesDisappear() {
+        let rows = result.rows(for: [miss, later], showsAll: true)
+        #expect(rows.map(\.rule.id) == [miss.id, later.id])
+        #expect(result.winner(in: [miss, later]) == nil)
+    }
+
+    @Test func newRulesAreShownWithoutEntry() {
+        let added = Rule(name: "Neu")
+        let rows = result.rows(for: [added, miss, hit, later], showsAll: false)
+        #expect(rows.map(\.rule.id) == [added.id, hit.id, later.id])
+        #expect(rows.first?.entry == nil)
+        #expect(rows.map(\.position) == [1, 3, 4])
+    }
+
+    /// Umbenannt: Zeile und Gewinner zeigen den aktuellen Namen.
+    @Test func changedRulesShowTheirCurrentState() {
+        var renamed = hit
+        renamed.name = "Neuer Name"
+        #expect(result.rows(for: [miss, renamed, later], showsAll: false).first?.rule.name == "Neuer Name")
+        #expect(result.winner(in: [miss, renamed, later])?.name == "Neuer Name")
+    }
+}

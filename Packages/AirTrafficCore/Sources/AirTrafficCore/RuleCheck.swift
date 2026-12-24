@@ -76,6 +76,34 @@ public struct RuleCheckResult: Sendable, Equatable {
     }
 }
 
+/// Aktuelle Regel mit ihrem Eintrag im (evtl. älteren) Prüfergebnis.
+public struct RuleCheckRow: Sendable, Equatable {
+    public var rule: Rule
+    /// Aktuelle Position, 1-basiert.
+    public var position: Int
+    /// Nil = Regel kam erst nach diesem Ergebnis dazu.
+    public var entry: RuleCheckEntry?
+}
+
+extension RuleCheckResult {
+    /// Ordnet das Ergebnis den aktuellen Regeln zu. Bei laufender Prüfung kann es älter sein: Reihenfolge und
+    /// Position folgen den Regeln, gelöschte fehlen, neue stehen ohne Eintrag da. Ohne `showsAll` nur passende
+    /// und noch nicht geprüfte.
+    public func rows(for rules: [Rule], showsAll: Bool) -> [RuleCheckRow] {
+        let byID = Dictionary(entries.map { ($0.ruleID, $0) }, uniquingKeysWith: { first, _ in first })
+        return rules.enumerated().compactMap { index, rule in
+            let entry = byID[rule.id]
+            guard showsAll || entry?.matches != false else { return nil }
+            return RuleCheckRow(rule: rule, position: index + 1, entry: entry)
+        }
+    }
+
+    /// Regel, die greift, im aktuellen Stand; nil, wenn keine greift oder sie inzwischen gelöscht ist.
+    public func winner(in rules: [Rule]) -> Rule? {
+        decision.matchedRuleID.flatMap { id in rules.first { $0.id == id } }
+    }
+}
+
 extension RuleEngine {
     /// Prüft eine URL gegen alle Regeln. Rein; ändert nichts.
     ///
@@ -85,7 +113,11 @@ extension RuleEngine {
     /// Ein Zeitbudget für alles: zuerst genau der Lauf von `decide` (dessen Auswertungen
     /// wiederverwendet werden), danach mit dem Rest des Budgets die übrigen Regeln. Zeitlimit = trifft nicht.
     public static func check(url: URL, context: LinkContext, config: Config) -> RuleCheckResult {
-        let budget = MatchBudget()
+        check(url: url, context: context, config: config, budget: MatchBudget())
+    }
+
+    /// Wie `check(url:context:config:)`, mit vorgegebenem Budget.
+    static func check(url: URL, context: LinkContext, config: Config, budget: MatchBudget) -> RuleCheckResult {
         let tooLong = MatchLimits.isTooLong(url)
         let (decision, known) = decideTracking(url: url, context: context, config: config, budget: budget)
         let winner = decision.matchedRuleID

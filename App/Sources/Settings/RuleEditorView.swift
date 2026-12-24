@@ -2,8 +2,18 @@ import AirTrafficCore
 import SwiftUI
 
 /// Regel-Editor: Kopf, Ablauf „Wenn → Umschreiben → Öffnen“, Testleiste unten.
+///
+/// Beim Wechsel der Regel bleibt die View bestehen (`RuleEditorHost`); eigener Zustand wird in
+/// `resetForRule` zurückgesetzt. Textfelder tragen die Regel-ID als Identität: Eines, in dem gerade
+/// getippt wird, darf seinen Text nicht in die nächste Regel mitnehmen.
+///
+/// Jede Karte steckt in einem `Memo` und wird nur neu gebaut, wenn sich ihre Werte ändern – sonst baute jedes
+/// getippte Zeichen alle Menüs, Felder und Schalter neu. Daraus folgt: Karten zeigen nur, was in ihrem
+/// Schlüssel steht (`rule` ist ein Wert, keine Bindung, damit sie nicht an der Konfiguration hängen), und
+/// ihre Aktionen lesen den Stand im Moment des Klicks aus dem Model (`currentRule`).
 struct RuleEditorView: View {
-    @Binding var rule: Rule
+    /// Gezeigter Stand; Änderungen gehen per ID an das Model (`update`, `binding`).
+    let rule: Rule
     @Bindable var model: AppModel
     /// Position in der Gesamtliste (1-basiert).
     let position: Int
@@ -21,30 +31,66 @@ struct RuleEditorView: View {
     /// Stabile Identität je Bedingung/Umschreibung statt Index (Fokus bleibt beim Löschen).
     @State private var conditionIDs: [UUID] = []
     @State private var rewriteIDs: [UUID] = []
+    @State private var evaluation = EditorEvaluation()
     /// Suche nach der KI-CLI vor dem Öffnen des Sheets; ein neuer Klick bricht die alte ab.
     @State private var assistTask: Task<Void, Never>?
     @Environment(\.undoManager) private var undoManager
 
-    init(rule: Binding<Rule>, model: AppModel, position: Int, onShowRule: @escaping (UUID) -> Void, checkURL: URL? = nil) {
-        _rule = rule
+    init(rule: Rule, model: AppModel, position: Int, onShowRule: @escaping (UUID) -> Void, checkURL: URL? = nil) {
+        self.rule = rule
         self.model = model
         self.position = position
         self.onShowRule = onShowRule
         self.checkURL = checkURL
-        let current = rule.wrappedValue
-        _conditionIDs = State(initialValue: current.conditions.map { _ in UUID() })
-        _rewriteIDs = State(initialValue: current.rewrites.map { _ in UUID() })
+        _conditionIDs = State(initialValue: rule.conditions.map { _ in UUID() })
+        _rewriteIDs = State(initialValue: rule.rewrites.map { _ in UUID() })
+    }
+
+    // MARK: Lesen und Schreiben der Regel
+
+    /// Aktueller Stand für Aktionen; `rule` ist in einer nicht neu gebauten Karte evtl. älter.
+    private var currentRule: Rule { model.rule(withID: rule.id) ?? rule }
+
+    private func update(_ change: (inout Rule) -> Void) {
+        model.updateRule(rule.id, change)
+    }
+
+    /// Liest und schreibt die aktuelle Regel mit dieser ID, ohne den Aufbau an `config` zu hängen.
+    ///
+    /// Der Wert vom letzten Rendern genügt nicht: Ein Textfeld schreibt beim Verlassen zurück, was die Bindung
+    /// liefert. Kommt der Tabulator vor dem nächsten Rendern, ginge sonst das zuletzt Getippte verloren.
+    private func binding<Value>(_ keyPath: WritableKeyPath<Rule, Value>) -> Binding<Value> {
+        let (model, shown) = (model, rule)
+        return Binding(
+            get: { (model.untrackedRule(shown.id) ?? shown)[keyPath: keyPath] },
+            set: { new in update { $0[keyPath: keyPath] = new } }
+        )
+    }
+
+    /// Wie `binding`, für eine Zeile; gibt es sie nicht mehr, wird nichts geschrieben.
+    private func binding<Element>(_ list: WritableKeyPath<Rule, [Element]>, at index: Int) -> Binding<Element> {
+        let current = binding(list)
+        let shown = rule[keyPath: list][index]
+        return Binding(
+            get: {
+                let elements = current.wrappedValue
+                return elements.indices.contains(index) ? elements[index] : shown
+            },
+            set: { new in
+                update { if $0[keyPath: list].indices.contains(index) { $0[keyPath: list][index] = new } }
+            }
+        )
     }
 
     /// Test-URL der Regel; leer = nil, damit nichts geschrieben wird.
     private var testURLText: Binding<String> {
-        Binding(
-            get: { rule.testURL ?? "" },
-            set: { rule.testURL = $0.isEmpty ? nil : $0 }
-        )
+        let current = binding(\.testURL)
+        return Binding(get: { current.wrappedValue ?? "" }, set: { current.wrappedValue = $0.isEmpty ? nil : $0 })
     }
 
-    private var trimmedTestURL: String {
+    private var trimmedTestURL: String { Self.trimmedTestURL(of: rule) }
+
+    private static func trimmedTestURL(of rule: Rule) -> String {
         (rule.testURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -73,28 +119,40 @@ struct RuleEditorView: View {
     }
 
     var body: some View {
-        let result = testURL.map {
-            RuleEngine.test(rule: rule, url: $0, context: testContext, config: model.config)
+        let outcome = testURL.map {
+            evaluation.outcome(for: RuleEditorReport.Input(
+                rule: rule, url: $0, context: testContext, rules: model.config.rules
+            ))
         }
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let pending = rule.pendingChange {
-                    PendingApprovalCard(
-                        rule: rule,
-                        pending: pending,
-                        testURL: testURL,
-                        onApprove: { model.approveRule(rule.id) },
-                        onDiscard: { model.discardPendingChange(rule.id, undoManager: undoManager) }
-                    )
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let pending = rule.pendingChange {
+                        PendingApprovalCard(
+                            rule: rule,
+                            pending: pending,
+                            outcome: outcome,
+                            onApprove: { model.approveRule(rule.id) },
+                            onDiscard: { model.discardPendingChange(rule.id, undoManager: undoManager) }
+                        )
+                    }
+                    Memo(HeaderKey(
+                        id: rule.id, name: rule.name, enabled: rule.enabled, action: rule.action,
+                        position: position, ruleCount: model.config.rules.count
+                    )) { header($0) }
+                    pipeline(outcome)
                 }
-                header
-                pipeline(result)
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, 20)
+                .id(Self.contentID)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 18)
-            .padding(.bottom, 20)
+            .onChange(of: rule.id) {
+                resetForRule()
+                scroll.scrollTo(Self.contentID, anchor: .top)
+            }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { testBar(result) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { testBar(outcome) }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { editorHeight = $0 }
         .sheet(item: $assistRequest) { request in
             RegexAssistantSheet(
@@ -113,23 +171,45 @@ struct RuleEditorView: View {
         }
     }
 
+    private static let contentID = "Inhalt"
+
+    /// Andere Regel im selben Editor: nichts von der vorigen übernehmen.
+    private func resetForRule() {
+        assistTask?.cancel()
+        assistTask = nil
+        assistRequest = nil
+        showKeyHint = false
+        simulatedSource = ""
+        simulatedModifiers = []
+    }
+
     // MARK: Kopf
 
-    private var header: some View {
+    private struct HeaderKey: Equatable {
+        var id: UUID
+        var name: String
+        var enabled: Bool
+        var action: Action
+        var position: Int
+        var ruleCount: Int
+    }
+
+    private func header(_ key: HeaderKey) -> some View {
         HStack(alignment: .center, spacing: 12) {
             RuleTargetIcon(action: rule.action, size: 40)
             VStack(alignment: .leading, spacing: 1) {
-                InlineNameField(text: $rule.name)
+                InlineNameField(text: binding(\.name)).id(rule.id)
                 Text(position == 1
-                     ? "Regel 1 von \(model.config.rules.count) · wird als erste geprüft"
-                     : "Regel \(position) von \(model.config.rules.count)")
+                     ? "Regel 1 von \(key.ruleCount) · wird als erste geprüft"
+                     : "Regel \(position) von \(key.ruleCount)")
                     .font(DS.help)
                     .foregroundStyle(.secondary)
                     .padding(.leading, 6)
             }
             Spacer(minLength: 12)
-            Toggle("Aktiv", isOn: $rule.enabled)
+            Toggle("Aktiv", isOn: binding(\.enabled))
                 .toggleStyle(.switch)
+                .id(rule.id)  // sonst gleitet der Schalter beim Wechsel der Regel
                 .font(DS.body)
                 .foregroundStyle(.secondary)
         }
@@ -137,7 +217,9 @@ struct RuleEditorView: View {
 
     // MARK: Ablauf
 
-    private func pipeline(_ result: RuleTestResult?) -> some View {
+    private func pipeline(_ outcome: TestOutcome?) -> some View {
+        let result = outcome?.result
+        let isStale = outcome?.isPending == true
         let matched = result?.matches == true
         let nodes: [PipelineNode.State] = if let result {
             [
@@ -150,15 +232,60 @@ struct RuleEditorView: View {
         }
         let rail = matched ? DS.green.opacity(0.55) : DS.separator
         return VStack(alignment: .leading, spacing: 12) {
-            PipelineRow(node: nodes[0], railBelow: rail) { conditionsCard(result) }
-            PipelineRow(node: nodes[1], railBelow: rail) { rewritesCard(result) }
-            PipelineRow(node: nodes[2], railBelow: nil) { actionCard }
+            PipelineRow(node: nodes[0], isStale: isStale, railBelow: rail) {
+                Memo(ConditionsKey(
+                    id: rule.id, match: rule.match, conditions: rule.conditions, rowIDs: conditionIDs,
+                    results: result?.conditionResults, isStale: isStale
+                )) { conditionsCard($0) }
+            }
+            PipelineRow(node: nodes[1], isStale: isStale, railBelow: rail) {
+                Memo(RewritesKey(
+                    id: rule.id, rewrites: rule.rewrites, rowIDs: rewriteIDs,
+                    steps: outcome.map(rewriteSteps) ?? []
+                )) { rewritesCard($0) }
+            }
+            PipelineRow(node: nodes[2], isStale: isStale, railBelow: nil) {
+                Memo(ActionKey(id: rule.id, action: rule.action, browsers: model.config.browsers)) { actionCard($0) }
+            }
         }
     }
 
-    private func conditionsCard(_ result: RuleTestResult?) -> some View {
+    private struct ConditionsKey: Equatable {
+        var id: UUID
+        var match: MatchMode
+        var conditions: [Condition]
+        var rowIDs: [UUID]
+        /// Ergebnis je Zeile; nil = keine gültige Test-URL.
+        var results: [Bool]?
+        var isStale: Bool
+    }
+
+    private struct RewritesKey: Equatable {
+        var id: UUID
+        var rewrites: [Rewrite]
+        var rowIDs: [UUID]
+        /// Leer = keine gültige Test-URL oder noch kein Ergebnis.
+        var steps: [RewriteStep]
+    }
+
+    private struct ActionKey: Equatable {
+        var id: UUID
+        var action: Action
+        var browsers: [AppRef]
+    }
+
+    private struct RowKey<Value: Equatable, Result: Equatable>: Equatable {
+        var ruleID: UUID
+        var index: Int
+        var count: Int
+        var value: Value
+        var result: Result
+        var isStale: Bool
+    }
+
+    private func conditionsCard(_ key: ConditionsKey) -> some View {
         StageCard(symbol: "line.3.horizontal.decrease", title: "Wenn", subtitle: "diese Bedingungen zutreffen:") {
-            Picker("Passt, wenn", selection: $rule.match) {
+            Picker("Passt, wenn", selection: binding(\.match)) {
                 Text("alle").tag(MatchMode.all)
                 Text("eine").tag(MatchMode.any)
                 Text("keine").tag(MatchMode.none)
@@ -168,16 +295,22 @@ struct RuleEditorView: View {
             .fixedSize()
             .help("alle / irgendeine / keine Bedingung muss zutreffen")
         } content: {
-            let ids = StableIDs.sync(conditionIDs, count: rule.conditions.count)
+            let ids = StableIDs.sync(key.rowIDs, count: rule.conditions.count)
             ForEach(Array(ids.enumerated()), id: \.element) { index, id in
-                ConditionRow(
-                    condition: .element(of: $rule.conditions, at: index, fallback: .linkType(.web)),
-                    testResult: result.flatMap {
-                        $0.conditionResults.indices.contains(index) ? $0.conditionResults[index] : nil
-                    },
-                    onDelete: { removeCondition(id) },
-                    onAssist: { target, match in assistCondition(at: index, target: target, match: match) }
-                )
+                let result = key.results.flatMap { $0.indices.contains(index) ? $0[index] : nil }
+                Memo(RowKey(
+                    ruleID: rule.id, index: index, count: ids.count,
+                    value: rule.conditions[index], result: result, isStale: key.isStale
+                )) { row in
+                    ConditionRow(
+                        condition: binding(\.conditions, at: index),
+                        ruleID: rule.id,
+                        testResult: row.result,
+                        isStale: row.isStale,
+                        onDelete: { removeCondition(id) },
+                        onAssist: { target, match in assistCondition(at: index, target: target, match: match) }
+                    )
+                }
                 Divider()
             }
             .onChange(of: ids) { conditionIDs = ids }
@@ -188,8 +321,8 @@ struct RuleEditorView: View {
                     .padding(.vertical, 8)
             }
             TextLinkButton("Bedingung", symbol: "plus") {
-                conditionIDs = StableIDs.sync(conditionIDs, count: rule.conditions.count) + [UUID()]
-                rule.conditions.append(.host(TextMatch(op: .equals, value: "")))
+                conditionIDs = StableIDs.sync(conditionIDs, count: currentRule.conditions.count) + [UUID()]
+                update { $0.conditions.append(.host(TextMatch(op: .equals, value: ""))) }
             }
             .padding(.top, 8)
             .help("Bedingung hinzufügen")
@@ -204,27 +337,34 @@ struct RuleEditorView: View {
         }
     }
 
-    private func rewritesCard(_ result: RuleTestResult?) -> some View {
+    private func rewritesCard(_ key: RewritesKey) -> some View {
         StageCard(symbol: "wand.and.rays", title: "Umschreiben", subtitle: rewriteSubtitle) {
             Button { assistRewrite(at: nil) } label: {
                 Label("Neue mit KI …", systemImage: "sparkles")
             }
             .help("Neue Umschreibung mit KI beschreiben")
         } content: {
-            let ids = StableIDs.sync(rewriteIDs, count: rule.rewrites.count)
+            let ids = StableIDs.sync(key.rowIDs, count: rule.rewrites.count)
             ForEach(Array(ids.enumerated()), id: \.element) { index, id in
-                RewriteRow(
-                    rewrite: .element(of: $rule.rewrites, at: index, fallback: Rewrite(pattern: "", template: "")),
-                    number: rule.rewrites.count > 1 ? index + 1 : nil,
-                    step: result.flatMap { rewriteStep($0, at: index) },
-                    onDelete: { removeRewrite(id) },
-                    onAssist: { assistRewrite(at: index) }
-                )
+                let step = key.steps.indices.contains(index) ? key.steps[index] : nil
+                Memo(RowKey(
+                    ruleID: rule.id, index: index, count: ids.count,
+                    value: rule.rewrites[index], result: step, isStale: step?.isStale == true
+                )) { row in
+                    RewriteRow(
+                        rewrite: binding(\.rewrites, at: index),
+                        ruleID: rule.id,
+                        number: row.count > 1 ? index + 1 : nil,
+                        step: row.result,
+                        onDelete: { removeRewrite(id) },
+                        onAssist: { assistRewrite(at: index) }
+                    )
+                }
             }
             .onChange(of: ids) { rewriteIDs = ids }
             TextLinkButton("Umschreibung", symbol: "plus") {
-                rewriteIDs = StableIDs.sync(rewriteIDs, count: rule.rewrites.count) + [UUID()]
-                rule.rewrites.append(Rewrite(pattern: "^(.*)$", template: "$1"))
+                rewriteIDs = StableIDs.sync(rewriteIDs, count: currentRule.rewrites.count) + [UUID()]
+                update { $0.rewrites.append(Rewrite(pattern: "^(.*)$", template: "$1")) }
             }
             .padding(.top, 8)
             .help("Umschreibung hinzufügen")
@@ -236,9 +376,9 @@ struct RuleEditorView: View {
         }
     }
 
-    private var actionCard: some View {
+    private func actionCard(_ key: ActionKey) -> some View {
         StageCard(symbol: "arrow.up.forward.app", title: "Öffnen") {
-            ActionEditor(action: $rule.action, browsers: model.config.browsers)
+            ActionEditor(action: binding(\.action), browsers: key.browsers)
         } content: {
             EmptyView()
         }
@@ -246,27 +386,19 @@ struct RuleEditorView: View {
 
     // MARK: Testleiste
 
-    private func testBar(_ result: RuleTestResult?) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Label("Test", systemImage: "flask")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .labelStyle(.titleAndIcon)
-                    .frame(width: 52, alignment: .leading)
-                if let checkURL {
-                    checkURLField(checkURL)
-                } else {
-                    DSTextField("Test-URL", text: testURLText, prompt: "https://…", mono: true)
-                }
-                SimulationButton(source: simulationSource, modifiers: simulationModifiers)
-            }
-            if let checkURL {
-                saveCheckURLRow(checkURL)
-            }
-
+    private func testBar(_ outcome: TestOutcome?) -> some View {
+        let shadow = outcome?.result?.shadowedBy.flatMap { id in
+            model.ruleIndex(id).map { Shadow(rule: model.config.rules[$0], number: $0 + 1) }
+        }
+        return VStack(alignment: .leading, spacing: 7) {
+            Memo(TestInputKey(id: rule.id, testURL: rule.testURL, checkURL: checkURL)) { _ in testInput }
             ScrollView {
-                testResults(result)
+                Memo(TestResultsKey(
+                    id: rule.id, enabled: rule.enabled, action: rule.action, isPendingApproval: rule.isPendingApproval,
+                    notMatched: outcome?.result.map(notMatchedText) ?? "", hasTestURL: !trimmedTestURL.isEmpty,
+                    outcome: outcome.map { TestResultsKey.Outcome(result: $0.result, isPending: $0.isPending) },
+                    shadow: shadow
+                )) { testResults($0) }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resultHeight = $0 }
             }
@@ -278,6 +410,57 @@ struct RuleEditorView: View {
         .padding(.bottom, 10)
         .background(DS.windowBackground)
         .overlay(alignment: .top) { Divider() }
+    }
+
+    private struct TestInputKey: Equatable {
+        var id: UUID
+        var testURL: String?
+        var checkURL: URL?
+    }
+
+    /// Frühere Regel, die für die Test-URL zuerst greift.
+    private struct Shadow: Equatable {
+        var rule: Rule
+        var number: Int
+    }
+
+    private struct TestResultsKey: Equatable {
+        struct Outcome: Equatable {
+            var result: RuleTestResult?
+            var isPending: Bool
+        }
+
+        var id: UUID
+        var enabled: Bool
+        var action: Action
+        var isPendingApproval: Bool
+        /// Text, wenn die Regel nicht trifft.
+        var notMatched: String
+        var hasTestURL: Bool
+        /// Nil = keine gültige Test-URL.
+        var outcome: Outcome?
+        var shadow: Shadow?
+    }
+
+    private var testInput: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Label("Test", systemImage: "flask")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
+                    .frame(width: 52, alignment: .leading)
+                if let checkURL {
+                    checkURLField(checkURL)
+                } else {
+                    DSTextField("Test-URL", text: testURLText, prompt: "https://…", mono: true).id(rule.id)
+                }
+                SimulationButton(source: simulationSource, modifiers: simulationModifiers)
+            }
+            if let checkURL {
+                saveCheckURLRow(checkURL)
+            }
+        }
     }
 
     /// Geprüfte URL statt Eingabefeld: nicht editierbar; Pill „aus URL-Prüfung“ in der Zeile darunter.
@@ -302,7 +485,7 @@ struct RuleEditorView: View {
         return HStack(spacing: 8) {
             StatusPill(.neutral, "aus URL-Prüfung", symbol: "link", small: true)
                 .fixedSize()
-            Button("Als Test-URL speichern") { rule.testURL = url.absoluteString }
+            Button("Als Test-URL speichern") { update { $0.testURL = url.absoluteString } }
                 .controlSize(.small)
                 .disabled(isSaved)
                 .help(isSaved ? "Ist bereits die Test-URL dieser Regel" : "Geprüfte URL als Test-URL dieser Regel speichern")
@@ -310,33 +493,31 @@ struct RuleEditorView: View {
         .padding(.leading, 60)
     }
 
-    @ViewBuilder private func testResults(_ result: RuleTestResult?) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if let result {
-                let shadowRule = result.shadowedBy.flatMap { id in model.rule(withID: id) }
+    private func testResults(_ key: TestResultsKey) -> some View {
+        let isPending = key.outcome?.isPending == true
+        return VStack(alignment: .leading, spacing: 7) {
+            if let result = key.outcome?.result {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if result.matches {
-                        StatusPill(.ok, shadowRule == nil ? "Trifft" : "Diese Regel trifft")
+                        StatusPill(.ok, key.shadow == nil ? "Trifft" : "Diese Regel trifft")
                             .fixedSize()
-                        ActionText.opens(rule.action, url: result.finalURL, hypothetical: shadowRule != nil)
+                        ActionText.opens(rule.action, url: result.finalURL, hypothetical: key.shadow != nil)
                             .font(DS.help)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        StatusPill(.neutral, notMatchedText(result), symbol: "xmark").fixedSize()
+                        StatusPill(.neutral, key.notMatched, symbol: "xmark").fixedSize()
                     }
-                    if !rule.enabled {
+                    if !key.enabled {
                         StatusPill(.neutral, "Regel ist aus – Test läuft trotzdem").fixedSize()
                     }
-                    if rule.isPendingApproval {
+                    if key.isPendingApproval {
                         StatusPill(.warning, "Vorschau – wirkt erst nach Freigabe", symbol: "clock").fixedSize()
                     }
                     Spacer(minLength: 0)
                 }
-                if let shadowRule, let shadowIndex = model.config.rules.firstIndex(where: { $0.id == shadowRule.id }) {
-                    shadowRow(shadowRule, number: shadowIndex + 1)
-                }
+                if let shadow = key.shadow { shadowRow(shadow.rule, number: shadow.number) }
                 ForEach(result.warnings, id: \.self) { warning in
                     Label(warning, systemImage: "exclamationmark.circle")
                         .font(DS.help)
@@ -345,13 +526,20 @@ struct RuleEditorView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .tintedRow(DS.red)
                 }
-            } else if trimmedTestURL.isEmpty {
+            } else if key.outcome != nil {
+                StatusPill(.neutral, "Wird geprüft …", symbol: "hourglass").fixedSize()
+            } else if !key.hasTestURL {
                 StatusPill(.neutral, "Test-URL eingeben, um die Regel zu prüfen", symbol: nil).fixedSize()
             } else {
                 StatusPill(.neutral, "Keine gültige URL", symbol: "exclamationmark.triangle").fixedSize()
             }
         }
+        .modifier(StaleResult(isStale: key.outcome?.result != nil && isPending))
         .padding(.leading, 60)
+        .overlay(alignment: .topLeading) {
+            // Unter der Beschriftung „Test“, damit nichts verrutscht.
+            if isPending { PendingSpinner().padding(.top, 3).padding(.leading, 2) }
+        }
     }
 
     private func notMatchedText(_ result: RuleTestResult) -> String {
@@ -391,26 +579,31 @@ struct RuleEditorView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Eingabe und Zwischenergebnis der Umschreibung `index` für die Test-URL.
-    private func rewriteStep(_ result: RuleTestResult, at index: Int) -> RewriteStep? {
-        guard result.rewriteSteps.indices.contains(index) else { return nil }
-        let input = index == 0 ? (testURL?.absoluteString ?? "") : result.rewriteSteps[index - 1]
-        return RewriteStep(input: input, output: result.rewriteSteps[index])
+    /// Eingabe und Zwischenergebnis je Umschreibung für die Test-URL.
+    private func rewriteSteps(_ outcome: TestOutcome) -> [RewriteStep] {
+        guard let report = outcome.report else { return [] }
+        var input = testURL?.absoluteString ?? ""
+        return zip(report.test.rewriteSteps, report.previews).map { output, match in
+            defer { input = output }
+            return RewriteStep(input: input, output: output, match: match, isStale: outcome.isPending)
+        }
     }
 
     /// Entfernt genau die Zeile mit dieser Identität.
     private func removeCondition(_ id: UUID) {
-        let ids = StableIDs.sync(conditionIDs, count: rule.conditions.count)
-        guard let index = ids.firstIndex(of: id), rule.conditions.indices.contains(index) else { return }
+        let count = currentRule.conditions.count
+        let ids = StableIDs.sync(conditionIDs, count: count)
+        guard let index = ids.firstIndex(of: id), index < count else { return }
         conditionIDs = ids.filter { $0 != id }
-        rule.conditions.remove(at: index)
+        update { $0.conditions.remove(at: index) }
     }
 
     private func removeRewrite(_ id: UUID) {
-        let ids = StableIDs.sync(rewriteIDs, count: rule.rewrites.count)
-        guard let index = ids.firstIndex(of: id), rule.rewrites.indices.contains(index) else { return }
+        let count = currentRule.rewrites.count
+        let ids = StableIDs.sync(rewriteIDs, count: count)
+        guard let index = ids.firstIndex(of: id), index < count else { return }
         rewriteIDs = ids.filter { $0 != id }
-        rule.rewrites.remove(at: index)
+        update { $0.rewrites.remove(at: index) }
     }
 
     // MARK: KI-Assistent
@@ -458,13 +651,14 @@ struct RuleEditorView: View {
     /// Übernahme per Regel-ID und gemerktem Wert der Umschreibung statt festem Index: wurde
     /// die Liste inzwischen geändert, trifft sie dieselbe Umschreibung oder legt eine neue an.
     private func assistRewrite(at index: Int?) {
+        let rule = currentRule
         let existing = index.flatMap { rule.rewrites.indices.contains($0) ? rule.rewrites[$0] : nil }
         let ruleID = rule.id
         let model = model
         openAssistant(RegexAssistantRequest(
             mode: .rewrite,
             context: index.map { "Umschreibung \($0 + 1) ersetzen oder verfeinern" } ?? "Neue Umschreibung",
-            examples: assistantExamples(beforeRewrite: index ?? rule.rewrites.count),
+            examples: assistantExamples(for: rule, beforeRewrite: index ?? rule.rewrites.count),
             current: existing.map { RegexSuggestion(pattern: $0.pattern, template: $0.template) },
             caseSensitive: existing?.caseSensitive ?? false,
             apply: { pattern, template, examples in
@@ -483,6 +677,7 @@ struct RuleEditorView: View {
     }
 
     private func assistCondition(at index: Int, target: RegexTarget, match: TextMatch) {
+        let rule = currentRule
         guard rule.conditions.indices.contains(index) else { return }
         let original = rule.conditions[index]
         let ruleID = rule.id
@@ -490,7 +685,7 @@ struct RuleEditorView: View {
         openAssistant(RegexAssistantRequest(
             mode: .condition(target),
             context: "Bedingung \(index + 1): \(target == .url ? "URL" : target == .host ? "Host" : "Pfad") passt auf Regex",
-            examples: assistantExamples(beforeRewrite: 0),
+            examples: assistantExamples(for: rule, beforeRewrite: 0),
             current: match.value.isEmpty ? nil : RegexSuggestion(pattern: match.value, template: nil),
             caseSensitive: match.caseSensitive,
             apply: { pattern, _, examples in
@@ -510,22 +705,16 @@ struct RuleEditorView: View {
 
     /// Noch keine Test-URL? Dann die erste Beispiel-URL aus dem Sheet übernehmen.
     private static func adoptTestURL(_ examples: [String], into rule: inout Rule) {
-        let current = (rule.testURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard current.isEmpty, let first = examples.first else { return }
+        guard trimmedTestURL(of: rule).isEmpty, let first = examples.first else { return }
         rule.testURL = first
     }
 
     /// Vorbelegung der Beispiel-URLs im KI-Sheet: Test-URL nach den Umschreibungen vor `index`.
-    private func assistantExamples(beforeRewrite index: Int) -> [String] {
+    private func assistantExamples(for rule: Rule, beforeRewrite index: Int) -> [String] {
         // Im Prüfmodus die geprüfte URL – dieselbe, die Bedingungen und Zwischenschritte zeigen.
-        let base = checkURL?.absoluteString ?? trimmedTestURL
+        let base = model.ruleCheckURL?.absoluteString ?? Self.trimmedTestURL(of: rule)
         guard !base.isEmpty else { return [] }
-        var text = base
-        for rewrite in rule.rewrites.prefix(index) {
-            guard let next = try? Rewriter.apply(rewrite, to: text) else { break }
-            text = next
-        }
-        return [text]
+        return [RegexAssistant.prefill(base, after: rule.rewrites.prefix(index))]
     }
 }
 
@@ -536,7 +725,8 @@ struct RuleEditorView: View {
 private struct PendingApprovalCard: View {
     let rule: Rule
     let pending: PendingChange
-    let testURL: URL?
+    /// Auswertung für die Test-URL; nil = keine gültige Test-URL.
+    let outcome: TestOutcome?
     let onApprove: () -> Void
     let onDiscard: () -> Void
 
@@ -585,12 +775,13 @@ private struct PendingApprovalCard: View {
                     action(rule.action)
                         .modifier(ChangedMark(changed: previous?.action != rule.action))
                 }
-                if let testURL {
+                if let outcome {
                     Divider().gridCellUnsizedAxes(.horizontal)
+                    let stale = StaleResult(isStale: outcome.report != nil && outcome.isPending)
                     GridRow {
                         rowTitle("Test-URL")
-                        preview(previous, url: testURL)
-                        preview(rule, url: testURL)
+                        preview(previous, output: outcome.report?.approvedOutput).modifier(stale)
+                        preview(rule, output: outcome.report?.pendingOutput).modifier(stale)
                     }
                 }
             }
@@ -658,10 +849,10 @@ private struct PendingApprovalCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func preview(_ rule: Rule?, url: URL) -> some View {
+    /// `output == nil`: wird noch berechnet.
+    @ViewBuilder private func preview(_ rule: Rule?, output: Rewriter.Output?) -> some View {
         Group {
-            if let rule {
-                let output = Rewriter.apply(rule.rewrites, to: url)
+            if let rule, let output {
                 VStack(alignment: .leading, spacing: 2) {
                     ActionText.opens(rule.action, url: output.url)
                     ForEach(output.warnings, id: \.self) { warning in
@@ -669,7 +860,7 @@ private struct PendingApprovalCard: View {
                     }
                 }
             } else {
-                Text("Regel gilt nicht").foregroundStyle(.secondary)
+                Text(rule == nil ? "Regel gilt nicht" : "Wird geprüft …").foregroundStyle(.secondary)
             }
         }
         .font(DS.help)
@@ -738,15 +929,42 @@ private struct ChangedMark: ViewModifier {
 
 // MARK: - Bausteine
 
+/// Baut den Inhalt nur neu, wenn sich `key` ändert.
+///
+/// Regeln für den Inhalt: Alles Gezeigte steht im Schlüssel (`@State`-Bindungen wie die Simulation erneuern
+/// sich selbst). Closures lesen beim Auslösen aus dem Model oder aus `@State`. Im Aufbau kein Zugriff auf
+/// `model.config`, sonst hinge der Inhalt an jeder Änderung; Bindungen lesen deshalb über `untrackedRule`.
+private struct Memo<Key: Equatable, Content: View>: View {
+    private let gate: Gate
+
+    init(_ key: Key, @ViewBuilder content: @escaping (Key) -> Content) {
+        gate = Gate(key: key, content: content)
+    }
+
+    var body: some View { gate.equatable() }
+
+    private struct Gate: View, Equatable {
+        let key: Key
+        let content: (Key) -> Content
+
+        nonisolated static func == (a: Gate, b: Gate) -> Bool {
+            MainActor.assumeIsolated { a.key == b.key }
+        }
+
+        var body: some View { content(key) }
+    }
+}
+
 /// Zeile im Ablauf: Knoten links, Schiene zur nächsten Stufe, Karte rechts.
 private struct PipelineRow<Content: View>: View {
     let node: PipelineNode.State
+    let isStale: Bool
     let railBelow: Color?
     @ViewBuilder let content: Content
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            PipelineNode(state: node).padding(.top, 8)
+            PipelineNode(state: node).modifier(StaleResult(isStale: isStale)).padding(.top, 8)
             content
         }
         .background(alignment: .topLeading) {
@@ -794,15 +1012,22 @@ private struct InlineNameField: View {
 }
 
 /// Eingabe und Ergebnis einer Umschreibung für die Test-URL.
-private struct RewriteStep {
+private struct RewriteStep: Equatable {
     let input: String
     let output: String
+    /// Erster Treffer des Musters in `input`.
+    let match: Rewriter.PreviewMatch
+    /// Gehört zu einer älteren Eingabe; das neue Ergebnis wird berechnet.
+    let isStale: Bool
 }
 
 private struct ConditionRow: View {
     @Binding var condition: Condition
+    /// Identität der Textfelder (siehe `RuleEditorView`).
+    let ruleID: UUID
     /// Ergebnis für die Test-URL; nil = keine gültige Test-URL.
     let testResult: Bool?
+    let isStale: Bool
     let onDelete: () -> Void
     let onAssist: (RegexTarget, TextMatch) -> Void
 
@@ -859,7 +1084,7 @@ private struct ConditionRow: View {
                 operatorPicker
 
                 Spacer(minLength: 0)
-                if let testResult { ConditionStatus(passed: testResult) }
+                if let testResult { ConditionStatus(passed: testResult).modifier(StaleResult(isStale: isStale)) }
             }
             HStack(spacing: 6) {
                 valueEditor(isError: regexError != nil)
@@ -909,12 +1134,16 @@ private struct ConditionRow: View {
     @ViewBuilder private func valueEditor(isError: Bool) -> some View {
         switch condition {
         case .url(let m), .host(let m), .path(let m):
-            DSTextField("Wert", text: textBinding(m, \.value), mono: true, isError: isError)
-        case .sourceApp(let id, let negated):
+            DSTextField("Wert", text: textBinding(m, \.value), mono: true, isError: isError).id(ruleID)
+        case .sourceApp(let id, _):
             SourceAppField(bundleIdentifier: Binding(
-                get: { id },
-                set: { condition = .sourceApp(bundleIdentifier: $0, negated: negated) }
+                get: { if case .sourceApp(let current, _) = condition { current } else { id } },
+                set: { new in
+                    guard case .sourceApp(_, let negated) = condition else { return }
+                    condition = .sourceApp(bundleIdentifier: new, negated: negated)
+                }
             ))
+            .id(ruleID)
         case .modifiers(let set, let negated):
             ModifierToggles(modifiers: Binding(
                 get: { set },
@@ -967,16 +1196,26 @@ private struct ConditionRow: View {
         }
     }
 
-    private func textBinding<T>(_ current: TextMatch, _ keyPath: WritableKeyPath<TextMatch, T>) -> Binding<T> {
+    /// Liest und schreibt den aktuellen Stand; `shown` nur, wenn die Bedingung inzwischen keinen Text mehr hat.
+    private func textBinding<T>(_ shown: TextMatch, _ keyPath: WritableKeyPath<TextMatch, T>) -> Binding<T> {
         Binding(
-            get: { current[keyPath: keyPath] },
-            set: { newValue in
-                var m = current
-                m[keyPath: keyPath] = newValue
+            get: {
                 switch condition {
-                case .url: condition = .url(m)
-                case .host: condition = .host(m)
-                case .path: condition = .path(m)
+                case .url(let m), .host(let m), .path(let m): m[keyPath: keyPath]
+                default: shown[keyPath: keyPath]
+                }
+            },
+            set: { newValue in
+                switch condition {
+                case .url(var m):
+                    m[keyPath: keyPath] = newValue
+                    condition = .url(m)
+                case .host(var m):
+                    m[keyPath: keyPath] = newValue
+                    condition = .host(m)
+                case .path(var m):
+                    m[keyPath: keyPath] = newValue
+                    condition = .path(m)
                 default: break
                 }
             }
@@ -986,15 +1225,17 @@ private struct ConditionRow: View {
 
 private struct RewriteRow: View {
     @Binding var rewrite: Rewrite
+    /// Identität der Textfelder (siehe `RuleEditorView`).
+    let ruleID: UUID
     /// Schrittnummer (ab 2 Schritten), sonst nil.
     let number: Int?
-    /// Zwischenergebnis für die Test-URL; nil = keine gültige Test-URL.
+    /// Zwischenergebnis für die Test-URL; nil = keine gültige Test-URL oder noch kein Ergebnis.
     let step: RewriteStep?
     let onDelete: () -> Void
     let onAssist: () -> Void
 
     var body: some View {
-        // Fehler einmal je Render; der Abgleich für die Vorschau läuft im Core (Cache und Zeitbudget).
+        // Fehler einmal je Render; der Treffer für die Vorschau kommt fertig aus `RuleEditorReport`.
         let error = Rewriter.validationError(for: rewrite)
         VStack(alignment: .leading, spacing: 0) {
             if let number {
@@ -1013,7 +1254,7 @@ private struct RewriteRow: View {
             }
             HStack(spacing: 8) {
                 label("Muster")
-                DSTextField("Muster", text: $rewrite.pattern, prompt: "Regex", mono: true, isError: error != nil)
+                DSTextField("Muster", text: $rewrite.pattern, prompt: "Regex", mono: true, isError: error != nil).id(ruleID)
                 AaToggle(isOn: $rewrite.caseSensitive)
                 IconButton("sparkles", help: "Diesen Schritt mit KI verfeinern", tint: DS.brand, action: onAssist)
                 IconButton("minus", help: "Umschreibung entfernen", action: onDelete)
@@ -1021,7 +1262,7 @@ private struct RewriteRow: View {
             .padding(.vertical, 5)
             HStack(spacing: 8) {
                 label("Vorlage")
-                DSTextField("Vorlage", text: $rewrite.template, prompt: "Vorlage mit $1 …", mono: true)
+                DSTextField("Vorlage", text: $rewrite.template, prompt: "Vorlage mit $1 …", mono: true).id(ruleID)
                 Color.clear.frame(width: 24 + 22 + 22 + 16, height: 1)
             }
             .padding(.vertical, 5)
@@ -1041,7 +1282,7 @@ private struct RewriteRow: View {
                     .foregroundStyle(DS.red)
                     .textSelection(.enabled)
             } else if let step {
-                switch Rewriter.previewMatch(for: rewrite, in: step.input) {
+                switch step.match {
                 case .noMatch, .invalidPattern:
                     Text("Muster trifft nicht – URL bleibt unverändert")
                         .font(DS.small)
@@ -1063,6 +1304,7 @@ private struct RewriteRow: View {
                 }
             }
         }
+        .modifier(StaleResult(isStale: step?.isStale == true))
         .padding(.leading, 60)
         .padding(.vertical, 2)
     }

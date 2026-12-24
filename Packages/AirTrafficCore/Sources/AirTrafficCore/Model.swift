@@ -682,16 +682,10 @@ extension Action: Codable {
 public struct LinkContext: Sendable, Equatable {
     public var sourceBundleIdentifier: String?
     public var modifiers: ModifierSet
-    public var runningBundleIdentifiers: Set<String>
 
-    public init(
-        sourceBundleIdentifier: String? = nil,
-        modifiers: ModifierSet = [],
-        runningBundleIdentifiers: Set<String> = []
-    ) {
+    public init(sourceBundleIdentifier: String? = nil, modifiers: ModifierSet = []) {
         self.sourceBundleIdentifier = sourceBundleIdentifier
         self.modifiers = modifiers
-        self.runningBundleIdentifiers = runningBundleIdentifiers
     }
 }
 

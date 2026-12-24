@@ -31,8 +31,7 @@ enum DecideCommand {
 
         let context = LinkContext(
             sourceBundleIdentifier: value(after: sourceFlag, in: arguments),
-            modifiers: [],
-            runningBundleIdentifiers: Apps.runningBundleIdentifiers()
+            modifiers: []
         )
         let decision: Decision
         if AirTrafficURL.isAirTrafficURL(url) {

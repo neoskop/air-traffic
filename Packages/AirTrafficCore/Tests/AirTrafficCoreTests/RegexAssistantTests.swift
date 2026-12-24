@@ -327,3 +327,40 @@ struct RegexAssistantTests {
         #expect(throws: LLMError.missingAPIKey) { try APIKeyResolver.resolve(environment: [:], store: nil) }
     }
 }
+
+@Suite("KI-Sheet: Live-Prüfung und Vorbelegung")
+struct RegexSheetTests {
+    @Test func inputEqualsDirectValidation() {
+        let examples = ["https://github.com/a/pull/1", "kein link", "https://example.com/"]
+        for (mode, template) in [(RegexAssistantMode.rewrite, "https://x.example/$1"), (.condition(.path), nil)] as [(RegexAssistantMode, String?)] {
+            for pattern in ["pull/(\\d+)", "github", "(", ""] {
+                let input = RegexValidationInput(
+                    pattern: pattern, template: template, caseSensitive: true, mode: mode, examples: examples
+                )
+                let direct = RegexAssistant.validate(
+                    pattern: pattern, template: template, caseSensitive: true, mode: mode, examples: examples
+                )
+                #expect(input.result() == direct)
+                #expect(input.result(budget: MatchBudget()) == direct, "mit gemeinsamem Budget dasselbe")
+            }
+        }
+    }
+
+    @Test func prefillAppliesEarlierRewrites() {
+        let rewrites = [Rewrite(pattern: "github", template: "gitlab"), Rewrite(pattern: "/a/", template: "/b/")]
+        let url = "https://github.com/a/1"
+        #expect(RegexAssistant.prefill(url, after: rewrites) == "https://gitlab.com/b/1")
+        #expect(RegexAssistant.prefill(url, after: rewrites.prefix(1)) == "https://gitlab.com/a/1")
+        #expect(RegexAssistant.prefill(url, after: rewrites.prefix(0)) == url)
+        #expect(RegexAssistant.prefill(url, after: [Rewrite(pattern: "(", template: "")] + rewrites) == url)
+    }
+
+    @Test func prefillDoesNotWaitForSlowPatterns() {
+        let evil = Rewrite(pattern: "^https://example\\.com/\\?q=(a|aa)+$", template: "x")
+        let url = "https://example.com/?q=" + String(repeating: "a", count: 3000) + "b"
+        let clock = ContinuousClock()
+        let start = clock.now
+        #expect(RegexAssistant.prefill(url, after: [evil, evil, evil]) == url)
+        #expect(clock.now - start < .milliseconds(250))
+    }
+}

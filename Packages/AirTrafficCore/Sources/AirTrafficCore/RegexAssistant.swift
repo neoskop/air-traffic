@@ -93,6 +93,29 @@ public struct RegexValidation: Sendable, Equatable {
     }
 }
 
+/// Eingaben der Live-Prüfung im KI-Sheet (für `LiveEvaluation`).
+public struct RegexValidationInput: Sendable, Equatable {
+    public var pattern: String
+    public var template: String?
+    public var caseSensitive: Bool
+    public var mode: RegexAssistantMode
+    public var examples: [String]
+
+    public init(pattern: String, template: String?, caseSensitive: Bool, mode: RegexAssistantMode, examples: [String]) {
+        self.pattern = pattern
+        self.template = template
+        self.caseSensitive = caseSensitive
+        self.mode = mode
+        self.examples = examples
+    }
+
+    public func result(budget: MatchBudget? = nil) -> RegexValidation {
+        RegexAssistant.validate(
+            pattern: pattern, template: template, caseSensitive: caseSensitive, mode: mode, examples: examples, budget: budget
+        )
+    }
+}
+
 /// Gesprächsverlauf für „Verfeinern“ (Multi-Turn).
 public struct RegexConversation: Sendable, Equatable {
     public let mode: RegexAssistantMode
@@ -296,6 +319,18 @@ public struct RegexAssistant: Sendable {
             .filter { !$0.isEmpty }
     }
 
+    /// Vorbelegung der Beispiel-URLs: `url` nach diesen Umschreibungen. Bricht beim ersten ungültigen oder
+    /// langsamen Muster ab, damit der Klick auf „KI“ nicht wartet; das Feld ist danach frei änderbar.
+    public static func prefill(_ url: String, after rewrites: some Sequence<Rewrite>) -> String {
+        let budget = MatchBudget(MatchLimits.liveBudget)
+        var text = url
+        for rewrite in rewrites {
+            guard let next = try? Rewriter.apply(rewrite, to: text, budget: budget) else { break }
+            text = next
+        }
+        return text
+    }
+
     /// Lokale Prüfung: Muster kompiliert; Modus Umschreiben: jedes Beispiel ergibt eine gültige URL.
     public static func validate(
         pattern: String,
@@ -303,6 +338,21 @@ public struct RegexAssistant: Sendable {
         caseSensitive: Bool = false,
         mode: RegexAssistantMode,
         examples: [String]
+    ) -> RegexValidation {
+        validate(
+            pattern: pattern, template: template, caseSensitive: caseSensitive, mode: mode, examples: examples, budget: nil
+        )
+    }
+
+    /// Wie oben; `budget` gesetzt = alle Beispiele teilen sich dieses Budget (sofortiger Versuch der Oberfläche),
+    /// `nil` = je Abgleich das übliche Budget.
+    static func validate(
+        pattern: String,
+        template: String?,
+        caseSensitive: Bool,
+        mode: RegexAssistantMode,
+        examples: [String],
+        budget: MatchBudget?
     ) -> RegexValidation {
         var problems: [RegexProblem] = []
         var hints: [String] = []
@@ -322,6 +372,10 @@ public struct RegexAssistant: Sendable {
 
         let target = target(of: mode)
         let matchSpec = TextMatch(op: .regex, value: pattern, caseSensitive: caseSensitive)
+        func matches(_ subject: String) -> Bool {
+            var ignored: String?
+            return TextMatcher.matches(matchSpec, subject, problem: &ignored, budget: budget ?? MatchBudget())
+        }
         var rows: [RegexExampleResult] = []
         for example in examples {
             guard let url = Rewriter.validURL(example) else {
@@ -331,16 +385,17 @@ public struct RegexAssistant: Sendable {
             }
             if mode.isRewrite {
                 let subject = url.absoluteString
-                let matches = TextMatcher.matches(matchSpec, subject)
+                let matches = matches(subject)
                 let output = (try? Rewriter.apply(
                     Rewrite(pattern: pattern, template: template ?? "", caseSensitive: caseSensitive),
-                    to: subject
+                    to: subject,
+                    budget: budget ?? MatchBudget()
                 )) ?? subject
                 let outputValid = Rewriter.validURL(output) != nil
                 if !outputValid { problems.append(.invalidResultURL(input: example, output: output)) }
                 rows.append(RegexExampleResult(input: example, inputIsValidURL: true, matches: matches, output: output, outputIsValidURL: outputValid))
             } else {
-                let matches = TextMatcher.matches(matchSpec, target.subject(of: url))
+                let matches = matches(target.subject(of: url))
                 rows.append(RegexExampleResult(input: example, inputIsValidURL: true, matches: matches, output: nil, outputIsValidURL: true))
             }
         }
